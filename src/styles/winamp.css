@@ -1,0 +1,344 @@
+/* Winamp 2.x Classic Base Skin Stylesheet */
+
+.winamp-root {
+  font-family: 'Tahoma', 'MS Sans Serif', 'Segoe UI', Arial, sans-serif;
+  user-select: none;
+  -webkit-font-smoothing: none;
+  font-smooth: never;
+}
+
+.winamp-window {
+  width: 275px;
+  background: linear-gradient(180deg, #2b2b44 0%, #1f1f33 45%, #171726 100%);
+  border-top: 1px solid #55557a;
+  border-left: 1px solid #55557a;
+  border-right: 1px solid #0b0b14;
+  border-bottom: 1px solid #0b0b14;
+  box-shadow: 0 0 0 1px #08080e, 0 8px 24px rgba(0, 0, 0, 0.75);
+  color: #ffffff;
+  position: relative;
+  box-sizing: border-box;
+}
+
+.winamp-main-window {
+  height: 116px;
+}
+
+.winamp-main-window.shaded {
+  height: 14px;
+  overflow: hidden;
+}
+
+.winamp-eq-window {
+  height: 116px;
+}
+
+.winamp-eq-window.shaded {
+  height: 14px;
+  overflow: hidden;
+}
+
+/* Titlebar */
+.winamp-titlebar {
+  height: 14px;
+  padding: 0 3px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  background: linear-gradient(180deg, #373754 0%, #212136 100%);
+  border-bottom: 1px solid #0f0f1a;
+  box-sizing: border-box;
+}
+
+.winamp-titlebar-bars {
+  flex: 1;
+  height: 7px;
+  background-image: repeating-linear-gradient(
+    to bottom,
+    #e7d6a5 0px,
+    #e7d6a5 1px,
+    #3d331d 1px,
+    #3d331d 2px,
+    #b69856 2px,
+    #b69856 3px,
+    #2b2416 3px,
+    #2b2416 4px
+  );
+  opacity: 0.92;
+}
+
+.winamp-titlebar-text {
+  font-size: 7px;
+  font-weight: 700;
+  letter-spacing: 0.7px;
+  color: #ffffff;
+  text-shadow: 1px 1px 0 #000000;
+  line-height: 1;
+  padding: 0 3px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.winamp-titlebar-btn {
+  width: 9px;
+  height: 9px;
+  padding: 0;
+  border-top: 1px solid #8a8aa8;
+  border-left: 1px solid #8a8aa8;
+  border-right: 1px solid #12121e;
+  border-bottom: 1px solid #12121e;
+  background: linear-gradient(180deg, #525270 0%, #2a2a40 100%);
+  color: #d7d7e8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 7px;
+  line-height: 1;
+}
+
+.winamp-titlebar-btn:active {
+  border-top: 1px solid #12121e;
+  border-left: 1px solid #12121e;
+  border-right: 1px solid #8a8aa8;
+  border-bottom: 1px solid #8a8aa8;
+}
+
+/* Inset LCD boxes */
+.winamp-lcd {
+  background-color: #000000;
+  border-top: 1px solid #0b0b12;
+  border-left: 1px solid #0b0b12;
+  border-right: 1px solid #4c4c6e;
+  border-bottom: 1px solid #4c4c6e;
+  box-sizing: border-box;
+}
+
+.winamp-bevel-inset {
+  border-top: 1px solid #0b0b12;
+  border-left: 1px solid #0b0b12;
+  border-right: 1px solid #4c4c6e;
+  border-bottom: 1px solid #4c4c6e;
+}
+
+.winamp-bevel-outset {
+  border-top: 1px solid #55557a;
+  border-left: 1px solid #55557a;
+  border-right: 1px solid #0b0b14;
+  border-bottom: 1px solid #0b0b14;
+}
+
+/* Classic metallic silver-gray 3D buttons */
+.winamp-btn {
+  background: linear-gradient(180deg, #e2e6eb 0%, #b5bcc6 48%, #9aa2ad 52%, #7d8692 100%);
+  border-top: 1px solid #f5f7fa;
+  border-left: 1px solid #f5f7fa;
+  border-right: 1px solid #3c424b;
+  border-bottom: 1px solid #3c424b;
+  color: #161922;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0;
+  position: relative;
+}
+
+.winamp-btn:hover {
+  background: linear-gradient(180deg, #eef1f5 0%, #c1c7d0 48%, #a7aeb8 52%, #88909c 100%);
+}
+
+.winamp-btn:active,
+.winamp-btn.is-pressed {
+  background: linear-gradient(180deg, #8b939f 0%, #a5acb6 55%, #b8bec7 100%);
+  border-top: 1px solid #3c424b;
+  border-left: 1px solid #3c424b;
+  border-right: 1px solid #f5f7fa;
+  border-bottom: 1px solid #f5f7fa;
+  padding-top: 1px;
+  padding-left: 1px;
+}
+
+.winamp-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* Small green LED dot on SHUFFLE, REPEAT, EQ, PL, ON, AUTO */
+.winamp-led {
+  width: 4px;
+  height: 4px;
+  display: inline-block;
+  flex-shrink: 0;
+  background-color: #152b1c;
+  border-top: 1px solid #0a140d;
+  border-left: 1px solid #0a140d;
+  border-right: 1px solid #536659;
+  border-bottom: 1px solid #536659;
+  box-sizing: border-box;
+}
+
+.winamp-led.on {
+  background-color: #00ff00;
+  box-shadow: 0 0 3px #00ff00;
+}
+
+/* Marquee */
+@keyframes winamp-marquee-scroll {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.winamp-marquee-track {
+  display: inline-flex;
+  white-space: nowrap;
+  will-change: transform;
+}
+
+.winamp-marquee-track.animate {
+  animation: winamp-marquee-scroll 14s linear infinite;
+}
+
+.winamp-marquee-track:hover {
+  animation-play-state: paused;
+}
+
+/* Sliders */
+.winamp-seek-groove {
+  width: 248px;
+  height: 10px;
+  background: linear-gradient(180deg, #0d0d16 0%, #191928 100%);
+  border-top: 1px solid #090910;
+  border-left: 1px solid #090910;
+  border-right: 1px solid #4c4c6e;
+  border-bottom: 1px solid #4c4c6e;
+  position: relative;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.winamp-seek-thumb {
+  position: absolute;
+  top: -1px;
+  width: 29px;
+  height: 10px;
+  background: linear-gradient(180deg, #f3e4bc 0%, #cfa95f 48%, #9c7b3b 100%);
+  border-top: 1px solid #fff5d6;
+  border-left: 1px solid #fff5d6;
+  border-right: 1px solid #4e3b17;
+  border-bottom: 1px solid #4e3b17;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.winamp-seek-thumb::after {
+  content: '';
+  position: absolute;
+  inset: 2px 4px;
+  border-top: 1px solid #6b5221;
+  border-bottom: 1px solid #f7ebca;
+  background: linear-gradient(180deg, #b89550 0%, #dfd0a3 100%);
+}
+
+.winamp-vol-groove {
+  height: 8px;
+  border-top: 1px solid #090910;
+  border-left: 1px solid #090910;
+  border-right: 1px solid #4c4c6e;
+  border-bottom: 1px solid #4c4c6e;
+  position: relative;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.winamp-slider-thumb {
+  position: absolute;
+  top: -2px;
+  width: 14px;
+  height: 10px;
+  background: linear-gradient(180deg, #e7eaef 0%, #b5bcc6 50%, #7d8692 100%);
+  border-top: 1px solid #ffffff;
+  border-left: 1px solid #ffffff;
+  border-right: 1px solid #353b45;
+  border-bottom: 1px solid #353b45;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  pointer-events: none;
+}
+
+.winamp-slider-thumb span {
+  width: 1px;
+  height: 5px;
+  background: #3d434e;
+  border-right: 1px solid #eef1f5;
+}
+
+/* Playlist & Stations Scrollbar */
+.winamp-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.winamp-scrollbar::-webkit-scrollbar-track {
+  background: #141422;
+  border-left: 1px solid #0a0a12;
+}
+
+.winamp-scrollbar::-webkit-scrollbar-thumb {
+  background: linear-gradient(90deg, #5c5c7d 0%, #3a3a54 100%);
+  border-top: 1px solid #8a8aa8;
+  border-left: 1px solid #8a8aa8;
+  border-right: 1px solid #141422;
+  border-bottom: 1px solid #141422;
+  border-radius: 0;
+}
+
+.winamp-pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Playlist / Stations popup menus */
+.winamp-popup {
+  background: #232336;
+  border-top: 1px solid #5a5a80;
+  border-left: 1px solid #5a5a80;
+  border-right: 1px solid #0a0a12;
+  border-bottom: 1px solid #0a0a12;
+  box-shadow: 2px 3px 10px rgba(0, 0, 0, 0.85);
+}
+
+.winamp-popup-item {
+  width: 100%;
+  text-align: left;
+  padding: 3px 6px;
+  font-size: 9px;
+  color: #00e600;
+  background: #000000;
+  border: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.winamp-popup-item:hover {
+  background: #0000c6;
+  color: #ffffff;
+}
+
+/* Windows XP Bliss-inspired desktop wallpaper */
+.winamp-xp-desktop {
+  background-color: #2468c8;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1600 900' preserveAspectRatio='xMidYMid slice'%3E%3Cdefs%3E%3ClinearGradient id='sky' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%231b5ec7'/%3E%3Cstop offset='45%25' stop-color='%235aa2ee'/%3E%3Cstop offset='72%25' stop-color='%23a8d4fa'/%3E%3C/linearGradient%3E%3ClinearGradient id='hillBack' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%236cb938'/%3E%3Cstop offset='100%25' stop-color='%233d871b'/%3E%3C/linearGradient%3E%3ClinearGradient id='hillFront' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%2388d642'/%3E%3Cstop offset='50%25' stop-color='%2356a824'/%3E%3Cstop offset='100%25' stop-color='%232e6e14'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='1600' height='900' fill='url(%23sky)'/%3E%3Cg fill='%23ffffff' opacity='0.82'%3E%3Cellipse cx='260' cy='180' rx='170' ry='55'/%3E%3Cellipse cx='350' cy='165' rx='120' ry='48'/%3E%3Cellipse cx='980' cy='210' rx='210' ry='60'/%3E%3Cellipse cx='1110' cy='195' rx='140' ry='50'/%3E%3Cellipse cx='1380' cy='140' rx='160' ry='45'/%3E%3C/g%3E%3Cpath d='M0 540 Q420 430 880 530 T1600 490 L1600 900 L0 900 Z' fill='url(%23hillBack)'/%3E%3Cpath d='M0 610 Q520 480 1050 615 T1600 560 L1600 900 L0 900 Z' fill='url(%23hillFront)'/%3E%3C/svg%3E");
+  background-size: cover;
+  background-position: center;
+}

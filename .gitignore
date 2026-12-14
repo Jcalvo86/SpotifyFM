@@ -1,0 +1,34 @@
+# Dependencias y build
+node_modules/
+dist/
+dist-ssr/
+*.tsbuildinfo
+.vite/
+coverage/
+
+# Variables de entorno y secretos locales
+.env
+.env.*
+!.env.example
+*.local
+
+# Backups personales exportados
+spotifyfm-estaciones-*.json
+
+# Vercel
+.vercel/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
