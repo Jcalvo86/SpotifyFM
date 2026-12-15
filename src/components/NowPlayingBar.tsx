@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  FastForward,
   Laptop,
   LogOut,
   Mic,
@@ -9,16 +10,20 @@ import {
   Play,
   RefreshCw,
   Scissors,
+  Settings,
   SkipForward,
   Smartphone,
   Speaker,
+  Youtube,
 } from 'lucide-react';
 import { formatMs } from '../engine/chapterParser';
 import type { SpotifyDevice, SpotifyPlaybackState, SpotifyUser } from '../spotify/types';
-import type { ActiveEpisodeState, CutPoint, RadioMode } from '../types/radio';
+import type { ActiveEpisodeState, CutPoint, MediaProvider, RadioMode } from '../types/radio';
+import type { YouTubeUserProfile } from '../youtube/types';
 
 interface NowPlayingBarProps {
   mode: RadioMode;
+  activeProvider: MediaProvider | null;
   playback: SpotifyPlaybackState | null;
   displayProgressMs: number;
   currentEpisode: ActiveEpisodeState | null;
@@ -26,18 +31,23 @@ interface NowPlayingBarProps {
   devices: SpotifyDevice[];
   selectedDeviceId: string | null;
   user: SpotifyUser | null;
+  spotifyConnected: boolean;
+  youtubeProfile: YouTubeUserProfile | null;
   isPipOpen: boolean;
   isPipSupported: boolean;
   webPlayerReady: boolean;
   needsStreamingReauth: boolean;
   onTogglePlayPause: () => void;
   onSkip: () => void;
+  canSkipPodcast: boolean;
+  onSkipPodcast: () => void;
   onSwitchToMusic: () => void;
   onSwitchToPodcast: () => void;
   onSelectDevice: (deviceId: string) => void;
   onRefreshDevices: () => void;
   onReconnectChrome: () => void;
   onTogglePip: () => void;
+  onOpenSettings: () => void;
   onLogout: () => void;
 }
 
@@ -50,6 +60,7 @@ function getDeviceIcon(type: string) {
 
 export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   mode,
+  activeProvider,
   playback,
   displayProgressMs,
   currentEpisode,
@@ -57,18 +68,23 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   devices,
   selectedDeviceId,
   user,
+  spotifyConnected,
+  youtubeProfile,
   isPipOpen,
   isPipSupported,
   webPlayerReady,
   needsStreamingReauth,
   onTogglePlayPause,
   onSkip,
+  canSkipPodcast,
+  onSkipPodcast,
   onSwitchToMusic,
   onSwitchToPodcast,
   onSelectDevice,
   onRefreshDevices,
   onReconnectChrome,
   onTogglePip,
+  onOpenSettings,
   onLogout,
 }) => {
   const [showDevices, setShowDevices] = useState(false);
@@ -175,10 +191,22 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
             type="button"
             onClick={onSkip}
             className="text-[#B3B3B3] hover:text-white p-1.5 transition cursor-pointer"
-            title="Siguiente"
+            title={mode === 'PLAYING_PODCAST' ? 'Saltar segmento actual' : 'Siguiente'}
           >
             <SkipForward className="w-4 h-4 fill-current" />
           </button>
+
+          {canSkipPodcast && (
+            <button
+              type="button"
+              onClick={onSkipPodcast}
+              className="text-xs font-semibold text-[#FBBF24] hover:text-white flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/30 transition cursor-pointer"
+              title="Saltar podcast completo e ir a música (luego empieza un nuevo episodio)"
+            >
+              <FastForward className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Saltar podcast</span>
+            </button>
+          )}
         </div>
 
         <div className="w-full flex items-center gap-2 text-[11px] font-mono text-[#B3B3B3]">
@@ -226,109 +254,129 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
           </button>
         )}
 
-        <div className="relative">
-          <button
-            type="button"
-            onClick={() => {
-              setShowDevices((v) => !v);
-              onRefreshDevices();
-            }}
-            className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full transition cursor-pointer ${
-              activeDevice
-                ? 'text-[#1DB954] bg-[#1DB954]/10 hover:bg-[#1DB954]/20'
-                : 'text-[#B3B3B3] hover:text-white hover:bg-white/10'
-            }`}
-            title="Seleccionar dispositivo de Spotify"
+        {activeProvider === 'youtube' || !spotifyConnected ? (
+          <div
+            className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full text-red-300 bg-red-500/15"
+            title="Reproducción de audio desde YouTube en este navegador"
           >
-            {activeDevice ? getDeviceIcon(activeDevice.type) : <Laptop className="w-4 h-4" />}
-            <span className="hidden sm:inline max-w-[140px] truncate">
-              {activeDevice?.name ?? 'Dispositivo'}
-            </span>
-          </button>
+            <Youtube className="w-4 h-4" />
+            <span className="hidden sm:inline">YouTube Audio</span>
+          </div>
+        ) : (
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setShowDevices((v) => !v);
+                onRefreshDevices();
+              }}
+              className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full transition cursor-pointer ${
+                activeDevice
+                  ? 'text-[#1DB954] bg-[#1DB954]/10 hover:bg-[#1DB954]/20'
+                  : 'text-[#B3B3B3] hover:text-white hover:bg-white/10'
+              }`}
+              title="Seleccionar dispositivo de Spotify"
+            >
+              {activeDevice ? getDeviceIcon(activeDevice.type) : <Laptop className="w-4 h-4" />}
+              <span className="hidden sm:inline max-w-[140px] truncate">
+                {activeDevice?.name ?? 'Dispositivo'}
+              </span>
+            </button>
 
-          {showDevices && (
-            <div className="absolute bottom-12 right-0 w-72 rounded-xl bg-[#282828] border border-white/10 shadow-2xl p-3 z-50">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-bold text-white">Conectar a un dispositivo</span>
-                <button
-                  type="button"
-                  onClick={onRefreshDevices}
-                  className="p-1 text-[#B3B3B3] hover:text-white cursor-pointer"
-                  title="Actualizar"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              {needsStreamingReauth ? (
-                <div className="mb-2.5 rounded-lg bg-[#1DB954]/10 border border-[#1DB954]/30 p-2.5 space-y-2">
-                  <p className="text-[11px] text-[#D1D5DB] leading-snug">
-                    Activá el reproductor integrado para escuchar en Chrome sin tener que abrir Spotify aparte.
-                  </p>
+            {showDevices && (
+              <div className="absolute bottom-12 right-0 w-72 rounded-xl bg-[#282828] border border-white/10 shadow-2xl p-3 z-50">
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-xs font-bold text-white">Conectar a un dispositivo</span>
                   <button
                     type="button"
-                    onClick={onReconnectChrome}
-                    className="w-full rounded-full bg-[#1DB954] hover:bg-[#1ED760] text-black text-xs font-bold py-1.5 px-3 transition cursor-pointer"
+                    onClick={onRefreshDevices}
+                    className="p-1 text-[#B3B3B3] hover:text-white cursor-pointer"
+                    title="Actualizar"
                   >
-                    Activar reproductor en Chrome
+                    <RefreshCw className="w-3.5 h-3.5" />
                   </button>
                 </div>
-              ) : webPlayerReady ? (
-                <p className="mb-2 text-[11px] text-[#1ED760] font-medium">
-                  ● Reproductor Chrome activo
-                </p>
-              ) : null}
-              {devices.length === 0 ? (
-                <p className="text-xs text-[#B3B3B3] py-2">
-                  No se detectaron dispositivos activos. Abrí Spotify en tu PC o celular.
-                </p>
-              ) : (
-                <div className="space-y-1 max-h-48 overflow-y-auto">
-                  {devices.map((dev) => {
-                    const isSelected = dev.id === selectedDeviceId || dev.is_active;
-                    return (
-                      <button
-                        key={dev.id ?? dev.name}
-                        type="button"
-                        disabled={!dev.id}
-                        onClick={() => {
-                          if (dev.id) {
-                            onSelectDevice(dev.id);
-                            setShowDevices(false);
-                          }
-                        }}
-                        className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-xs transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-[#1DB954]/20 text-[#1ED760] font-semibold'
-                            : 'text-white hover:bg-white/10'
-                        }`}
-                      >
-                        {getDeviceIcon(dev.type)}
-                        <span className="flex-1 truncate">{dev.name}</span>
-                        {dev.is_active && <span className="text-[10px]">Activo</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
+                {needsStreamingReauth ? (
+                  <div className="mb-2.5 rounded-lg bg-[#1DB954]/10 border border-[#1DB954]/30 p-2.5 space-y-2">
+                    <p className="text-[11px] text-[#D1D5DB] leading-snug">
+                      Activá el reproductor integrado para escuchar en Chrome sin tener que abrir Spotify aparte.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onReconnectChrome}
+                      className="w-full rounded-full bg-[#1DB954] hover:bg-[#1ED760] text-black text-xs font-bold py-1.5 px-3 transition cursor-pointer"
+                    >
+                      Activar reproductor en Chrome
+                    </button>
+                  </div>
+                ) : webPlayerReady ? (
+                  <p className="mb-2 text-[11px] text-[#1ED760] font-medium">
+                    ● Reproductor Chrome activo
+                  </p>
+                ) : null}
+                {devices.length === 0 ? (
+                  <p className="text-xs text-[#B3B3B3] py-2">
+                    No se detectaron dispositivos activos. Abrí Spotify en tu PC o celular.
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-48 overflow-y-auto">
+                    {devices.map((dev) => {
+                      const isSelected = dev.id === selectedDeviceId || dev.is_active;
+                      return (
+                        <button
+                          key={dev.id ?? dev.name}
+                          type="button"
+                          disabled={!dev.id}
+                          onClick={() => {
+                            if (dev.id) {
+                              onSelectDevice(dev.id);
+                              setShowDevices(false);
+                            }
+                          }}
+                          className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-left text-xs transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-[#1DB954]/20 text-[#1ED760] font-semibold'
+                              : 'text-white hover:bg-white/10'
+                          }`}
+                        >
+                          {getDeviceIcon(dev.type)}
+                          <span className="flex-1 truncate">{dev.name}</span>
+                          {dev.is_active && <span className="text-[10px]">Activo</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
-        {user && (
-          <div className="flex items-center gap-2 pl-2 border-l border-white/10">
+        <div className="flex items-center gap-1.5 pl-2 border-l border-white/10">
+          {(user?.display_name ?? user?.id ?? youtubeProfile?.title) && (
             <span className="hidden md:inline text-xs text-[#B3B3B3] max-w-[100px] truncate">
-              {user.display_name ?? user.id}
+              {user?.display_name ?? user?.id ?? youtubeProfile?.title}
             </span>
+          )}
+          <button
+            type="button"
+            onClick={onOpenSettings}
+            className="p-2 rounded-full text-[#B3B3B3] hover:text-white hover:bg-white/10 transition cursor-pointer"
+            title="Configuración de plataformas"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+          {spotifyConnected && (
             <button
               type="button"
               onClick={onLogout}
               className="p-2 rounded-full text-[#B3B3B3] hover:text-white hover:bg-white/10 transition cursor-pointer"
-              title="Cerrar sesión"
+              title="Cerrar sesión de Spotify"
             >
               <LogOut className="w-4 h-4" />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </div>
     </footer>
   );

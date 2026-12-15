@@ -1,15 +1,28 @@
 import type { SpotifyTrack } from '../spotify/types';
 
+export type MediaProvider = 'spotify' | 'youtube';
+export type YouTubeSourceKind = 'channel' | 'playlist';
+
+export interface UserSettings {
+  providers: {
+    spotify: boolean;
+    youtube: boolean;
+  };
+}
+
 export interface StationShowRef {
   id: string;
   name: string;
   image?: string;
+  provider?: MediaProvider;
+  sourceKind?: 'show' | YouTubeSourceKind;
 }
 
 export interface RadioStation {
   id: string;
   name: string;
   frequency: string;
+  musicProvider?: MediaProvider;
   playlistId: string;
   playlistName: string;
   playlistImage?: string;
@@ -49,6 +62,7 @@ export interface ActiveEpisodeState {
   positionMs: number;
   releaseDate: string;
   chapters: EpisodeChapter[];
+  provider?: MediaProvider;
 }
 
 export interface StationProgress {
@@ -71,6 +85,8 @@ export interface EpisodeCandidate {
   releaseDate: string;
   description: string;
   isInProgress: boolean;
+  chapters?: EpisodeChapter[];
+  provider?: MediaProvider;
 }
 
 export interface EpisodeSegment {
@@ -91,6 +107,7 @@ export type RundownItem =
       blockReason: 'intro' | 'between_segments' | 'between_podcasts';
       isCurrent: boolean;
       isPlayed?: boolean;
+      isUnembeddable?: boolean;
       track: SpotifyTrack | null;
       label: string;
       subtitle: string;
@@ -102,6 +119,7 @@ export type RundownItem =
       key: string;
       isCurrent: boolean;
       isPlayed?: boolean;
+      isUnembeddable?: boolean;
       episode: EpisodeCandidate;
       segment: EpisodeSegment;
     };

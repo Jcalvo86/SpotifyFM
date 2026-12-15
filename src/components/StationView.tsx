@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
+  Ban,
   Check,
   CheckCircle2,
   Clock,
+  FastForward,
   Mic,
   MoreVertical,
   Music2,
@@ -29,6 +31,8 @@ interface StationViewProps {
   station: RadioStation | null;
   mode: RadioMode;
   isLoading: boolean;
+  spotifyReady: boolean;
+  youtubeReady: boolean;
   currentMusicBlock: SpotifyTrack[];
   currentTrackIndex: number;
   currentEpisode: ActiveEpisodeState | null;
@@ -40,18 +44,26 @@ interface StationViewProps {
   onTogglePlayPause: () => void;
   onSwitchToMusic: () => void;
   onSwitchToPodcast: () => void;
+  onSkipPodcast: () => void;
   onRefreshEpisodes: () => void;
   onPlayEpisode: (ep: EpisodeCandidate, startMsOverride?: number) => void;
+  onPlayTrack: (
+    track: SpotifyTrack | null,
+    blockReason?: 'intro' | 'between_segments' | 'between_podcasts'
+  ) => void;
   onMarkEpisodeDone: (episodeId: string) => void;
   onChangeRundownMode: (mode: RundownDisplayMode) => void;
   onCreateStation: () => void;
   onEditStation: (station: RadioStation) => void;
+  onOpenSettings: () => void;
 }
 
 export const StationView: React.FC<StationViewProps> = ({
   station,
   mode,
   isLoading,
+  spotifyReady,
+  youtubeReady,
   currentEpisode,
   cutPoint,
   upcomingEpisodes,
@@ -61,12 +73,15 @@ export const StationView: React.FC<StationViewProps> = ({
   onTogglePlayPause,
   onSwitchToMusic,
   onSwitchToPodcast,
+  onSkipPodcast,
   onRefreshEpisodes,
   onPlayEpisode,
+  onPlayTrack,
   onMarkEpisodeDone,
   onChangeRundownMode,
   onCreateStation,
   onEditStation,
+  onOpenSettings,
 }) => {
   const [showRundownMenu, setShowRundownMenu] = useState(false);
   if (!station) {
@@ -92,6 +107,14 @@ export const StationView: React.FC<StationViewProps> = ({
   }
 
   const isPlaying = mode === 'PLAYING_MUSIC' || mode === 'PLAYING_PODCAST';
+  const usesSpotify =
+    (station.musicProvider ?? 'spotify') === 'spotify' ||
+    station.shows.some((s) => (s.provider ?? 'spotify') === 'spotify');
+  const usesYouTube =
+    station.musicProvider === 'youtube' ||
+    station.shows.some((s) => s.provider === 'youtube');
+  const missingSpotify = usesSpotify && !spotifyReady;
+  const missingYouTube = usesYouTube && !youtubeReady;
 
   return (
     <div className="h-full rounded-xl bg-[#121212] border border-white/5 overflow-y-auto flex flex-col">
@@ -154,15 +177,27 @@ export const StationView: React.FC<StationViewProps> = ({
           </button>
 
           {mode === 'PLAYING_PODCAST' ? (
-            <button
-              type="button"
-              onClick={onSwitchToMusic}
-              disabled={isLoading}
-              className="rounded-full bg-[#242424] hover:bg-[#333333] border border-white/10 text-white text-xs sm:text-sm font-semibold px-4 py-2.5 flex items-center gap-2 transition cursor-pointer"
-            >
-              <Music2 className="w-4 h-4 text-[#1DB954]" />
-              Ir a música ahora
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={onSwitchToMusic}
+                disabled={isLoading}
+                className="rounded-full bg-[#242424] hover:bg-[#333333] border border-white/10 text-white text-xs sm:text-sm font-semibold px-4 py-2.5 flex items-center gap-2 transition cursor-pointer"
+              >
+                <Music2 className="w-4 h-4 text-[#1DB954]" />
+                Ir a música ahora
+              </button>
+              <button
+                type="button"
+                onClick={onSkipPodcast}
+                disabled={isLoading}
+                className="rounded-full bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/40 text-[#FBBF24] hover:text-white text-xs sm:text-sm font-semibold px-4 py-2.5 flex items-center gap-2 transition cursor-pointer disabled:opacity-40"
+                title="Saltar todos los segmentos de este podcast e ir a música"
+              >
+                <FastForward className="w-4 h-4" />
+                Saltar podcast
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -197,6 +232,29 @@ export const StationView: React.FC<StationViewProps> = ({
 
       {/* Contenido principal */}
       <div className="p-6 space-y-6 flex-1">
+        {(missingSpotify || missingYouTube) && (
+          <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-4 py-3 text-xs sm:text-sm text-[#FDE68A] flex items-center justify-between gap-3">
+            <span>
+              Esta estación usa{' '}
+              <strong>
+                {missingSpotify && missingYouTube
+                  ? 'Spotify y YouTube'
+                  : missingSpotify
+                    ? 'Spotify'
+                    : 'YouTube'}
+              </strong>
+              , que está desactivado o sin configurar en tu cuenta.
+            </span>
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="rounded-full bg-[#F59E0B] text-black text-xs font-bold px-3.5 py-1.5 shrink-0 cursor-pointer"
+            >
+              Configurar
+            </button>
+          </div>
+        )}
+
         {noNewEpisodesNotice && (
           <div className="rounded-xl bg-[#F59E0B]/10 border border-[#F59E0B]/30 px-4 py-3 text-sm text-[#FDE68A] flex items-center justify-between gap-3">
             <span>
@@ -260,6 +318,16 @@ export const StationView: React.FC<StationViewProps> = ({
                     {formatMs(currentEpisode.durationMs)}
                   </p>
                 </div>
+                <button
+                  type="button"
+                  onClick={onSkipPodcast}
+                  disabled={isLoading}
+                  className="shrink-0 rounded-full bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/30 text-[#FBBF24] hover:text-white text-xs font-semibold px-3 py-1.5 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
+                  title="Saltar este episodio completo e ir a música"
+                >
+                  <FastForward className="w-3.5 h-3.5" />
+                  Saltar episodio
+                </button>
               </div>
 
               {currentEpisode.chapters.length > 0 && (
@@ -270,8 +338,11 @@ export const StationView: React.FC<StationViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-44 overflow-y-auto pr-1">
                     {currentEpisode.chapters.map((ch, idx) => {
                       const isActiveChapter =
-                        currentEpisode.positionMs >= ch.startMs &&
-                        currentEpisode.positionMs < ch.endMs;
+                        (idx === 0 && currentEpisode.positionMs < ch.endMs) ||
+                        (idx === currentEpisode.chapters.length - 1 &&
+                          currentEpisode.positionMs >= ch.startMs) ||
+                        (currentEpisode.positionMs >= ch.startMs &&
+                          currentEpisode.positionMs < ch.endMs);
                       const isCutBoundary = cutPoint && Math.abs(ch.endMs - cutPoint.cutAtMs) < 2000;
 
                       return (
@@ -397,24 +468,43 @@ export const StationView: React.FC<StationViewProps> = ({
                   return (
                     <div
                       key={item.key}
-                      className={`flex items-center gap-3 p-2.5 rounded-lg transition ${
+                      onClick={() => onPlayTrack(item.track, item.blockReason)}
+                      title={
+                        item.isUnembeddable
+                          ? 'No permite reproducción embebida en YouTube (se salta automáticamente)'
+                          : 'Reproducir canción'
+                      }
+                      className={`group flex items-center gap-3 p-2.5 rounded-lg transition cursor-pointer ${
                         item.isCurrent
                           ? 'bg-[#1DB954]/15 border border-[#1DB954]/40'
-                          : item.isPlayed
-                            ? 'opacity-50 hover:opacity-80'
-                            : 'hover:bg-[#1e1e1e]'
+                          : item.isUnembeddable
+                            ? 'opacity-55 hover:opacity-80 hover:bg-[#1e1e1e]'
+                            : item.isPlayed
+                              ? 'opacity-50 hover:opacity-80 hover:bg-[#1e1e1e]'
+                              : 'hover:bg-[#1e1e1e]'
                       }`}
                     >
                       <span className="w-6 text-xs font-mono text-center text-[#B3B3B3]">
-                        {item.isCurrent ? '▶' : item.isPlayed ? '✓' : idx + 1}
+                        {item.isCurrent ? (
+                          '▶'
+                        ) : item.isUnembeddable ? (
+                          <Ban className="w-3.5 h-3.5 text-red-400 mx-auto" />
+                        ) : item.isPlayed ? (
+                          '✓'
+                        ) : (
+                          idx + 1
+                        )}
                       </span>
 
-                      <div className="w-10 h-10 rounded-md overflow-hidden bg-[#282828] shrink-0 flex items-center justify-center">
+                      <div className="relative w-10 h-10 rounded-md overflow-hidden bg-[#282828] shrink-0 flex items-center justify-center">
                         {item.image ? (
                           <img src={item.image} alt={item.label} className="w-full h-full object-cover" />
                         ) : (
                           <Music2 className="w-4 h-4 text-[#1DB954]" />
                         )}
+                        <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
+                          <Play className="w-4 h-4 text-white fill-current" />
+                        </div>
                       </div>
 
                       <div className="min-w-0 flex-1">
@@ -426,6 +516,14 @@ export const StationView: React.FC<StationViewProps> = ({
                           >
                             {item.label}
                           </p>
+                          {item.isUnembeddable && (
+                            <span
+                              title="No permite reproducción embebida en YouTube"
+                              className="shrink-0 text-red-400 flex items-center"
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                            </span>
+                          )}
                           <span className="shrink-0 rounded bg-[#1DB954]/15 text-[#1ED760] text-[10px] font-bold px-1.5 py-0.5">
                             MÚSICA · {reasonLabel}
                           </span>
@@ -446,7 +544,9 @@ export const StationView: React.FC<StationViewProps> = ({
                 return (
                   <div
                     key={item.key}
-                    className={`group flex items-center gap-3 p-2.5 rounded-lg transition ${
+                    onClick={() => onPlayEpisode(episode, segment.startMs)}
+                    title={`Reproducir desde ${formatMs(segment.startMs)}`}
+                    className={`group flex items-center gap-3 p-2.5 rounded-lg transition cursor-pointer ${
                       item.isCurrent
                         ? 'bg-[#F59E0B]/15 border border-[#F59E0B]/40'
                         : item.isPlayed
@@ -455,15 +555,18 @@ export const StationView: React.FC<StationViewProps> = ({
                     }`}
                   >
                     <span className="w-6 text-xs font-mono text-center text-[#FBBF24]">
-                      {item.isCurrent ? '▶' : item.isPlayed ? '✓' : idx + 1}
+                      {item.isCurrent ? (
+                        '▶'
+                      ) : item.isUnembeddable ? (
+                        <Ban className="w-3.5 h-3.5 text-red-400 mx-auto" />
+                      ) : item.isPlayed ? (
+                        '✓'
+                      ) : (
+                        idx + 1
+                      )}
                     </span>
 
-                    <button
-                      type="button"
-                      onClick={() => onPlayEpisode(episode, segment.startMs)}
-                      className="relative w-10 h-10 rounded-md overflow-hidden bg-[#282828] shrink-0 cursor-pointer"
-                      title={`Reproducir desde ${formatMs(segment.startMs)}`}
-                    >
+                    <div className="relative w-10 h-10 rounded-md overflow-hidden bg-[#282828] shrink-0">
                       {episode.image ? (
                         <img
                           src={episode.image}
@@ -478,7 +581,7 @@ export const StationView: React.FC<StationViewProps> = ({
                       <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 flex items-center justify-center transition">
                         <Play className="w-4 h-4 text-white fill-current" />
                       </div>
-                    </button>
+                    </div>
 
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
@@ -489,6 +592,14 @@ export const StationView: React.FC<StationViewProps> = ({
                         >
                           {episode.title}
                         </p>
+                        {item.isUnembeddable && (
+                          <span
+                            title="No permite reproducción embebida en YouTube"
+                            className="shrink-0 text-red-400 flex items-center"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </span>
+                        )}
                         <span className="shrink-0 rounded bg-[#F59E0B]/20 text-[#FBBF24] text-[10px] font-bold px-1.5 py-0.5">
                           PODCAST · Seg {segment.index}/{segment.total}
                         </span>
@@ -505,7 +616,10 @@ export const StationView: React.FC<StationViewProps> = ({
 
                     <button
                       type="button"
-                      onClick={() => onMarkEpisodeDone(episode.episodeId)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onMarkEpisodeDone(episode.episodeId);
+                      }}
                       title="Marcar episodio completo como escuchado"
                       className="p-2 rounded-full text-[#727272] hover:text-[#1DB954] hover:bg-white/5 transition cursor-pointer"
                     >

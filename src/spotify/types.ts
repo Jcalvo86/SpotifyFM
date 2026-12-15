@@ -51,6 +51,7 @@ export interface SpotifyAlbum {
 
 export interface SpotifyTrack {
   type: 'track';
+  provider?: 'spotify' | 'youtube';
   id: string;
   uri: string;
   name: string;
@@ -77,6 +78,7 @@ export interface SpotifyResumePoint {
 
 export interface SpotifyEpisode {
   type: 'episode';
+  provider?: 'spotify' | 'youtube';
   id: string;
   uri: string;
   name: string;

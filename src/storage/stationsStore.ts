@@ -11,11 +11,19 @@ export const EMPTY_PROGRESS: StationProgress = {
   recentTrackUris: [],
 };
 
-function normalizeStation(s: RadioStation): RadioStation {
+export function normalizeStation(s: RadioStation): RadioStation {
   const betweenPodcasts = s.songsBetweenPodcasts ?? s.songsPerBlock ?? 2;
   const betweenSegments = s.songsBetweenSegments ?? 1;
   return {
     ...s,
+    musicProvider: s.musicProvider ?? 'spotify',
+    shows: Array.isArray(s.shows)
+      ? s.shows.map((sh) => ({
+          ...sh,
+          provider: sh.provider ?? 'spotify',
+          sourceKind: sh.sourceKind ?? (sh.provider === 'youtube' ? 'channel' : 'show'),
+        }))
+      : [],
     songsBetweenSegments: Math.max(1, betweenSegments),
     songsBetweenPodcasts: Math.max(1, betweenPodcasts),
     songsPerBlock: betweenPodcasts,
@@ -121,4 +129,29 @@ export function parseImportedStationsJson(rawJson: string): RadioStation[] {
         Boolean(s && typeof s.id === 'string' && typeof s.name === 'string' && typeof s.playlistId === 'string')
     )
     .map(normalizeStation);
+}
+
+const UNEMBEDDABLE_URIS_KEY = 'spotifyfm_yt_unembeddable_v1';
+
+export function loadUnembeddableUris(): string[] {
+  try {
+    const raw = localStorage.getItem(UNEMBEDDABLE_URIS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function addUnembeddableUri(uri: string): string[] {
+  const existing = loadUnembeddableUris();
+  if (existing.includes(uri)) return existing;
+  const next = [...existing, uri].slice(-500);
+  try {
+    localStorage.setItem(UNEMBEDDABLE_URIS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+  return next;
 }

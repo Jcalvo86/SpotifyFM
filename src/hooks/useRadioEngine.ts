@@ -4,9 +4,11 @@ import {
   buildEpisodeQueue,
   buildRadioRundown,
   candidateToActiveEpisode,
+  findTrackIndexInBlock,
   isEpisodeNearEnd,
   pickMusicBlock,
   pickNextEpisode,
+  skipEpisodeInProgress,
   type ShowWithEpisodes,
 } from '../engine/radioScheduler';
 import { createBackgroundInterval } from '../engine/workerTimer';
@@ -29,11 +31,19 @@ import {
   transferPlayback,
 } from '../spotify/api';
 import { redirectToSpotifyLogin } from '../spotify/auth';
-import type { SpotifyDevice, SpotifyPlaybackState, SpotifyTrack } from '../spotify/types';
+import type {
+  SpotifyDevice,
+  SpotifyEpisode,
+  SpotifyPlayableItem,
+  SpotifyPlaybackState,
+  SpotifyTrack,
+} from '../spotify/types';
 import { useSpotifyWebPlayer } from '../spotify/webPlayback';
 import {
+  addUnembeddableUri,
   getStationProgress,
   loadSelectedDeviceId,
+  loadUnembeddableUris,
   saveSelectedDeviceId,
   saveStationProgress,
 } from '../storage/stationsStore';
@@ -41,12 +51,23 @@ import type {
   ActiveEpisodeState,
   CutPoint,
   EpisodeCandidate,
+  MediaProvider,
   RadioMode,
   RadioStation,
   RundownDisplayMode,
   RundownItem,
   StationProgress,
 } from '../types/radio';
+import { getYouTubePlaylistTracks, getYouTubeSourceEpisodes } from '../youtube/api';
+import { useYouTubeAudioPlayer, type YouTubePlayerSnapshot } from '../youtube/player';
+import { extractYouTubeVideoIdFromUri } from '../youtube/types';
+
+export interface EngineProvidersConfig {
+  spotifyEnabled: boolean;
+  spotifyAuthenticated: boolean;
+  youtubeEnabled: boolean;
+  youtubeReady: boolean;
+}
 
 export interface RadioEngineState {
   mode: RadioMode;
@@ -63,12 +84,60 @@ export interface RadioEngineState {
   error: string | null;
 }
 
+function buildYouTubePlaybackState(
+  item: SpotifyPlayableItem | null,
+  snapshot: YouTubePlayerSnapshot,
+  shuffleState = false
+): SpotifyPlaybackState {
+  return {
+    device: {
+      id: 'youtube-audio',
+      is_active: true,
+      is_private_session: false,
+      is_restricted: false,
+      name: 'YouTube Audio',
+      type: 'Computer',
+      volume_percent: snapshot.volumePercent,
+    },
+    shuffle_state: shuffleState,
+    repeat_state: 'off',
+    timestamp: Date.now(),
+    progress_ms: snapshot.positionMs,
+    is_playing: snapshot.isPlaying,
+    currently_playing_type: item?.type === 'episode' ? 'episode' : 'track',
+    item,
+  };
+}
+
+function episodeToPlayableItem(ep: ActiveEpisodeState): SpotifyEpisode {
+  return {
+    type: 'episode',
+    provider: ep.provider ?? 'youtube',
+    id: ep.episodeId,
+    uri: ep.uri,
+    name: ep.title,
+    description: '',
+    duration_ms: ep.durationMs,
+    release_date: ep.releaseDate,
+    images: ep.image ? [{ url: ep.image }] : [],
+    show: {
+      id: ep.showId,
+      name: ep.showName,
+    },
+  };
+}
+
 export function useRadioEngine(
   station: RadioStation | null,
-  isAuthenticated: boolean,
+  providers: EngineProvidersConfig,
   rundownMode: RundownDisplayMode = 'shift_played'
 ) {
+  const isSpotifyActive = providers.spotifyEnabled && providers.spotifyAuthenticated;
+  const isYouTubeActive = providers.youtubeEnabled && providers.youtubeReady;
+  const hasAnyProvider = isSpotifyActive || isYouTubeActive;
+
   const [mode, setMode] = useState<RadioMode>('IDLE');
+  const [activeProvider, setActiveProvider] = useState<MediaProvider | null>(null);
   const [playback, setPlayback] = useState<SpotifyPlaybackState | null>(null);
   const [devices, setDevices] = useState<SpotifyDevice[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(() => loadSelectedDeviceId());
@@ -80,6 +149,7 @@ export function useRadioEngine(
   const [upcomingEpisodes, setUpcomingEpisodes] = useState<EpisodeCandidate[]>([]);
   const [sessionHistory, setSessionHistory] = useState<RundownItem[]>([]);
   const [noNewEpisodesNotice, setNoNewEpisodesNotice] = useState<boolean>(false);
+  const [unembeddableUris, setUnembeddableUris] = useState<string[]>(() => loadUnembeddableUris());
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [displayProgressMs, setDisplayProgressMs] = useState<number>(0);
@@ -119,31 +189,71 @@ export function useRadioEngine(
     pauseWebPlayer,
     seekWebPlayer,
     setWebPlayerVolume,
-  } = useSpotifyWebPlayer(isAuthenticated);
+  } = useSpotifyWebPlayer(isSpotifyActive);
+
+  const youtubeEndedHandlerRef = useRef<() => void>(() => {});
+  const youtubeEmbedErrorHandlerRef = useRef<(failedUri?: string) => void>(() => {});
+  const consecutiveYtSkipsRef = useRef<number>(0);
+  const ytPlayer = useYouTubeAudioPlayer(
+    providers.youtubeEnabled,
+    useCallback(() => {
+      youtubeEndedHandlerRef.current();
+    }, []),
+    useCallback((msg: string, code: number) => {
+      if ((code === 101 || code === 150 || code === 100) && activeProviderRef.current === 'youtube') {
+        const failedUri = activeYouTubeItemRef.current?.uri;
+        if (failedUri) {
+          setUnembeddableUris(addUnembeddableUri(failedUri));
+        }
+        consecutiveYtSkipsRef.current += 1;
+        if (consecutiveYtSkipsRef.current <= 12) {
+          youtubeEmbedErrorHandlerRef.current(failedUri);
+          return;
+        }
+        setError(
+          'Demasiados videos seguidos de YouTube tienen la reproducción embebida deshabilitada. Probá otra playlist o usá Spotify para música.'
+        );
+        return;
+      }
+      setError(msg);
+    }, []),
+    useCallback(() => {
+      consecutiveYtSkipsRef.current = 0;
+    }, [])
+  );
 
   const isUsingWebPlayer = useCallback(
     () => Boolean(webDeviceId && (deviceIdRef.current === webDeviceId || !deviceIdRef.current)),
     [webDeviceId]
   );
 
-  const cachedTracksRef = useRef<{ playlistId: string; tracks: SpotifyTrack[] } | null>(null);
+  const cachedTracksRef = useRef<{ playlistId: string; provider: MediaProvider; tracks: SpotifyTrack[] } | null>(null);
   const cachedShowsRef = useRef<{ stationId: string; data: ShowWithEpisodes[] } | null>(null);
   const playlistContextFallbackRef = useRef<boolean>(false);
   const contextPlayedUrisRef = useRef<string[]>([]);
   const activeMusicBlockTargetCountRef = useRef<number>(2);
   const transitionLockRef = useRef<boolean>(false);
   const modeRef = useRef<RadioMode>(mode);
+  const activeProviderRef = useRef<MediaProvider | null>(activeProvider);
+  const activeYouTubeItemRef = useRef<SpotifyPlayableItem | null>(null);
   const stationRef = useRef<RadioStation | null>(station);
   const musicBlockRef = useRef<SpotifyTrack[]>(currentMusicBlock);
+  const trackIndexRef = useRef<number>(currentTrackIndex);
   const episodeRef = useRef<ActiveEpisodeState | null>(currentEpisode);
   const cutPointRef = useRef<CutPoint | null>(cutPoint);
   const deviceIdRef = useRef<string | null>(selectedDeviceId);
   const activeDeviceMetaRef = useRef<SpotifyDevice | null>(null);
   const lastPausedModeRef = useRef<'PLAYING_MUSIC' | 'PLAYING_PODCAST'>('PLAYING_MUSIC');
+  const [lastActiveMode, setLastActiveMode] = useState<'PLAYING_MUSIC' | 'PLAYING_PODCAST'>(
+    'PLAYING_MUSIC'
+  );
+  const pendingTrackUriRef = useRef<{ uri: string; until: number } | null>(null);
 
   modeRef.current = mode;
+  activeProviderRef.current = activeProvider;
   stationRef.current = station;
   musicBlockRef.current = currentMusicBlock;
+  trackIndexRef.current = currentTrackIndex;
   episodeRef.current = currentEpisode;
   cutPointRef.current = cutPoint;
   deviceIdRef.current = selectedDeviceId;
@@ -154,7 +264,10 @@ export function useRadioEngine(
   }, []);
 
   const refreshDevices = useCallback(async () => {
-    if (!isAuthenticated) return [];
+    if (!isSpotifyActive) {
+      setDevices([]);
+      return [];
+    }
     try {
       const apiList = await getDevices();
       const list = [...apiList];
@@ -184,7 +297,7 @@ export function useRadioEngine(
       console.warn('No se pudieron cargar los dispositivos:', err);
       return [];
     }
-  }, [isAuthenticated, webDeviceId]);
+  }, [isSpotifyActive, webDeviceId]);
 
   const selectDevice = useCallback(async (deviceId: string) => {
     setSelectedDeviceId(deviceId);
@@ -284,53 +397,123 @@ export function useRadioEngine(
     return chosen.id;
   }, [activateWebPlayer, needsStreamingReauth, refreshDevices, webDeviceId, webPlayerReady]);
 
-  const loadStationMedia = useCallback(async (targetStation: RadioStation, forceRefresh = false) => {
-    let tracks: SpotifyTrack[] = [];
-    if (!forceRefresh && cachedTracksRef.current?.playlistId === targetStation.playlistId) {
-      tracks = cachedTracksRef.current.tracks;
-    } else {
-      try {
-        tracks = await getPlaylistTracks(targetStation.playlistId);
-        playlistContextFallbackRef.current = false;
-      } catch (err) {
-        if (err instanceof SpotifyApiError && err.status === 403) {
-          playlistContextFallbackRef.current = true;
-          tracks = [];
-        } else {
-          throw err;
+  const pauseOtherProvider = useCallback(
+    async (nextProvider: MediaProvider) => {
+      if (nextProvider === 'youtube' && activeProviderRef.current === 'spotify') {
+        const handled = isUsingWebPlayer() ? await pauseWebPlayer().catch(() => false) : false;
+        if (!handled) {
+          await pausePlayback(deviceIdRef.current).catch(() => undefined);
         }
+      } else if (nextProvider === 'spotify' && activeProviderRef.current === 'youtube') {
+        ytPlayer.pause();
       }
-      cachedTracksRef.current = { playlistId: targetStation.playlistId, tracks };
-    }
+    },
+    [isUsingWebPlayer, pauseWebPlayer, ytPlayer]
+  );
 
-    let showsData: ShowWithEpisodes[];
-    if (!forceRefresh && cachedShowsRef.current?.stationId === targetStation.id) {
-      showsData = cachedShowsRef.current.data;
-    } else {
-      showsData = await Promise.all(
-        targetStation.shows.map(async (show) => ({
-          showId: show.id,
-          showName: show.name,
-          showImage: show.image,
-          episodes: await getShowEpisodes(show.id, 15),
-        }))
-      );
-      cachedShowsRef.current = { stationId: targetStation.id, data: showsData };
-    }
+  const loadStationMedia = useCallback(
+    async (targetStation: RadioStation, forceRefresh = false) => {
+      const musicProvider: MediaProvider = targetStation.musicProvider ?? 'spotify';
+      let tracks: SpotifyTrack[] = [];
 
-    const progress = getStationProgress(targetStation.id);
-    const queue = buildEpisodeQueue(showsData, progress);
-    setPlaylistTracks(tracks);
-    setUpcomingEpisodes(queue);
-    if (progress.activeEpisode) {
-      setCurrentEpisode(progress.activeEpisode);
-    }
+      if (
+        !forceRefresh &&
+        cachedTracksRef.current?.playlistId === targetStation.playlistId &&
+        cachedTracksRef.current.provider === musicProvider
+      ) {
+        tracks = cachedTracksRef.current.tracks;
+      } else if (musicProvider === 'youtube') {
+        if (!isYouTubeActive) {
+          throw new Error(
+            'Esta estación usa música de YouTube, pero YouTube está desactivado o sin configurar en Ajustes.'
+          );
+        }
+        tracks = await getYouTubePlaylistTracks(targetStation.playlistId, targetStation.playlistName);
+        playlistContextFallbackRef.current = false;
+        cachedTracksRef.current = { playlistId: targetStation.playlistId, provider: 'youtube', tracks };
+      } else {
+        if (!isSpotifyActive) {
+          throw new Error(
+            'Esta estación usa música de Spotify, pero Spotify está desactivado o sin conectar en Ajustes.'
+          );
+        }
+        try {
+          tracks = await getPlaylistTracks(targetStation.playlistId);
+          playlistContextFallbackRef.current = false;
+        } catch (err) {
+          if (err instanceof SpotifyApiError && err.status === 403) {
+            playlistContextFallbackRef.current = true;
+            tracks = [];
+          } else {
+            throw err;
+          }
+        }
+        cachedTracksRef.current = { playlistId: targetStation.playlistId, provider: 'spotify', tracks };
+      }
 
-    return { tracks, showsData, progress, queue };
-  }, []);
+      let showsData: ShowWithEpisodes[];
+      if (!forceRefresh && cachedShowsRef.current?.stationId === targetStation.id) {
+        showsData = cachedShowsRef.current.data;
+      } else {
+        showsData = await Promise.all(
+          targetStation.shows.map(async (show) => {
+            const p: MediaProvider = show.provider ?? 'spotify';
+            if (p === 'youtube') {
+              if (!isYouTubeActive) {
+                return {
+                  showId: show.id,
+                  showName: show.name,
+                  showImage: show.image,
+                  provider: 'youtube' as const,
+                  episodes: [],
+                };
+              }
+              const kind = show.sourceKind === 'playlist' ? 'playlist' : 'channel';
+              return {
+                showId: show.id,
+                showName: show.name,
+                showImage: show.image,
+                provider: 'youtube' as const,
+                episodes: await getYouTubeSourceEpisodes(show.id, kind, show.name, 20),
+              };
+            }
+
+            if (!isSpotifyActive) {
+              return {
+                showId: show.id,
+                showName: show.name,
+                showImage: show.image,
+                provider: 'spotify' as const,
+                episodes: [],
+              };
+            }
+            return {
+              showId: show.id,
+              showName: show.name,
+              showImage: show.image,
+              provider: 'spotify' as const,
+              episodes: await getShowEpisodes(show.id, 15),
+            };
+          })
+        );
+        cachedShowsRef.current = { stationId: targetStation.id, data: showsData };
+      }
+
+      const progress = getStationProgress(targetStation.id);
+      const queue = buildEpisodeQueue(showsData, progress);
+      setPlaylistTracks(tracks);
+      setUpcomingEpisodes(queue);
+      if (progress.activeEpisode) {
+        setCurrentEpisode(progress.activeEpisode);
+      }
+
+      return { tracks, showsData, progress, queue };
+    },
+    [isSpotifyActive, isYouTubeActive]
+  );
 
   const refreshEpisodes = useCallback(async () => {
-    if (!station || !isAuthenticated) return;
+    if (!station || !hasAnyProvider) return;
     setIsLoading(true);
     setError(null);
     try {
@@ -340,24 +523,27 @@ export function useRadioEngine(
     } finally {
       setIsLoading(false);
     }
-  }, [station, isAuthenticated, loadStationMedia]);
+  }, [station, hasAnyProvider, loadStationMedia]);
 
   // Cargar episodios, dispositivos y estado inicial de reproducción
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isSpotifyActive) {
+      setDevices([]);
+      return;
+    }
     void refreshDevices();
     void getPlaybackState()
       .then((state) => {
         if (state) setPlayback(state);
       })
       .catch(() => undefined);
-  }, [isAuthenticated, refreshDevices]);
+  }, [isSpotifyActive, refreshDevices]);
 
   useEffect(() => {
-    if (webDeviceId) {
+    if (webDeviceId && isSpotifyActive) {
       void refreshDevices();
     }
-  }, [webDeviceId, refreshDevices]);
+  }, [webDeviceId, isSpotifyActive, refreshDevices]);
 
   useEffect(() => {
     setError(null);
@@ -367,7 +553,7 @@ export function useRadioEngine(
     setCutPoint(null);
     setSessionHistory([]);
 
-    if (!station || !isAuthenticated) {
+    if (!station || !hasAnyProvider) {
       setUpcomingEpisodes([]);
       setCurrentEpisode(null);
       setMode('IDLE');
@@ -385,7 +571,7 @@ export function useRadioEngine(
         setError(err instanceof Error ? err.message : 'Error al cargar la estación.');
       }
     })();
-  }, [station?.id, isAuthenticated, loadStationMedia]);
+  }, [station?.id, hasAnyProvider, isSpotifyActive, isYouTubeActive, loadStationMedia]);
 
   const startMusicBlock = useCallback(
     async (
@@ -393,13 +579,66 @@ export function useRadioEngine(
       explicitDeviceId?: string,
       songCountOverride?: number
     ) => {
-      const deviceId = explicitDeviceId ?? (await ensureDevice());
+      const musicProvider: MediaProvider = targetStation.musicProvider ?? 'spotify';
       const { tracks, progress } = await loadStationMedia(targetStation, false);
       const songCount = Math.max(
         1,
         songCountOverride ?? targetStation.songsBetweenPodcasts ?? targetStation.songsPerBlock ?? 2
       );
       activeMusicBlockTargetCountRef.current = songCount;
+
+      if (musicProvider === 'youtube') {
+        if (tracks.length === 0) {
+          throw new Error('La playlist de YouTube seleccionada no tiene videos reproducibles.');
+        }
+
+        const blockedSet = new Set(unembeddableUris);
+        const embeddableTracks = tracks.filter((t) => !blockedSet.has(t.uri));
+        const poolTracks = embeddableTracks.length > 0 ? embeddableTracks : tracks;
+
+        const { tracks: blockTracks, updatedRecentUris } = pickMusicBlock(
+          poolTracks,
+          songCount,
+          progress.recentTrackUris,
+          targetStation.shufflePlaylist
+        );
+
+        saveStationProgress(targetStation.id, {
+          ...progress,
+          recentTrackUris: updatedRecentUris,
+        });
+
+        await pauseOtherProvider('youtube');
+
+        const firstTrack = blockTracks[0];
+        const videoId = extractYouTubeVideoIdFromUri(firstTrack.uri);
+        if (!videoId) {
+          throw new Error('Video de YouTube inválido en la playlist.');
+        }
+
+        await ytPlayer.loadAndPlay(videoId, 0);
+        activeProviderRef.current = 'youtube';
+        setActiveProvider('youtube');
+        activeYouTubeItemRef.current = firstTrack;
+        contextPlayedUrisRef.current = [];
+        setCurrentMusicBlock(blockTracks);
+        setCurrentTrackIndex(0);
+        setCutPoint(null);
+        lastPausedModeRef.current = 'PLAYING_MUSIC';
+        setLastActiveMode('PLAYING_MUSIC');
+        setMode('PLAYING_MUSIC');
+        setPlayback(
+          buildYouTubePlaybackState(firstTrack, ytPlayer.getSnapshot(), targetStation.shufflePlaylist)
+        );
+        syncProgressAnchor(0, firstTrack.duration_ms, true);
+        return;
+      }
+
+      const deviceId = explicitDeviceId ?? (await ensureDevice());
+      await pauseOtherProvider('spotify');
+      activeProviderRef.current = 'spotify';
+      setActiveProvider('spotify');
+      activeYouTubeItemRef.current = null;
 
       if (tracks.length === 0) {
         if (!playlistContextFallbackRef.current) {
@@ -418,6 +657,7 @@ export function useRadioEngine(
         setCurrentTrackIndex(0);
         setCutPoint(null);
         lastPausedModeRef.current = 'PLAYING_MUSIC';
+        setLastActiveMode('PLAYING_MUSIC');
         setMode('PLAYING_MUSIC');
         return;
       }
@@ -463,10 +703,11 @@ export function useRadioEngine(
       setCurrentTrackIndex(0);
       setCutPoint(null);
       lastPausedModeRef.current = 'PLAYING_MUSIC';
+      setLastActiveMode('PLAYING_MUSIC');
       setMode('PLAYING_MUSIC');
       syncProgressAnchor(0, blockTracks[0]?.duration_ms ?? 0, true);
     },
-    [ensureDevice, loadStationMedia, runPlayWithActivation, syncProgressAnchor]
+    [ensureDevice, loadStationMedia, pauseOtherProvider, runPlayWithActivation, syncProgressAnchor, ytPlayer]
   );
 
   const startPodcastBlock = useCallback(
@@ -475,13 +716,12 @@ export function useRadioEngine(
       explicitDeviceId?: string,
       specificEpisode?: EpisodeCandidate
     ) => {
-      const deviceId = explicitDeviceId ?? (await ensureDevice());
       const { showsData, progress } = await loadStationMedia(targetStation, false);
 
       const candidate = specificEpisode ?? pickNextEpisode(showsData, progress);
       if (!candidate) {
         setNoNewEpisodesNotice(true);
-        await startMusicBlock(targetStation, deviceId);
+        await startMusicBlock(targetStation, explicitDeviceId);
         return;
       }
 
@@ -517,19 +757,39 @@ export function useRadioEngine(
       };
       saveStationProgress(targetStation.id, nextProgress);
 
-      await runPlayWithActivation(deviceId, 'podcast', (targetId) =>
-        playUris({
-          deviceId: targetId,
-          uris: [activeEp.uri],
-          positionMs: activeEp.positionMs,
-        })
-      );
+      const epProvider: MediaProvider =
+        activeEp.provider ?? (extractYouTubeVideoIdFromUri(activeEp.uri) ? 'youtube' : 'spotify');
+
+      if (epProvider === 'youtube') {
+        const videoId = extractYouTubeVideoIdFromUri(activeEp.uri) ?? activeEp.episodeId;
+        await pauseOtherProvider('youtube');
+        await ytPlayer.loadAndPlay(videoId, activeEp.positionMs);
+        activeProviderRef.current = 'youtube';
+        setActiveProvider('youtube');
+        const ytEpItem = episodeToPlayableItem(activeEp);
+        activeYouTubeItemRef.current = ytEpItem;
+        setPlayback(buildYouTubePlaybackState(ytEpItem, ytPlayer.getSnapshot(), false));
+      } else {
+        const deviceId = explicitDeviceId ?? (await ensureDevice());
+        await pauseOtherProvider('spotify');
+        activeProviderRef.current = 'spotify';
+        setActiveProvider('spotify');
+        activeYouTubeItemRef.current = null;
+        await runPlayWithActivation(deviceId, 'podcast', (targetId) =>
+          playUris({
+            deviceId: targetId,
+            uris: [activeEp.uri],
+            positionMs: activeEp.positionMs,
+          })
+        );
+      }
 
       setCurrentEpisode(activeEp);
       setCutPoint(nextCut);
       setCurrentMusicBlock([]);
       setCurrentTrackIndex(0);
       lastPausedModeRef.current = 'PLAYING_PODCAST';
+      setLastActiveMode('PLAYING_PODCAST');
       setMode('PLAYING_PODCAST');
       setUpcomingEpisodes(buildEpisodeQueue(showsData, nextProgress));
       syncProgressAnchor(activeEp.positionMs, activeEp.durationMs, true);
@@ -542,8 +802,13 @@ export function useRadioEngine(
     setIsLoading(true);
     setError(null);
     try {
-      const deviceId = await ensureDevice();
-      await startMusicBlock(station, deviceId);
+      const musicProvider: MediaProvider = station.musicProvider ?? 'spotify';
+      if (musicProvider === 'youtube') {
+        await startMusicBlock(station);
+      } else {
+        const deviceId = await ensureDevice();
+        await startMusicBlock(station, deviceId);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo iniciar la radio.');
       setMode('ERROR');
@@ -562,6 +827,28 @@ export function useRadioEngine(
         return;
       }
 
+      if (activeProviderRef.current === 'youtube') {
+        if (prevMode === 'PAUSED') {
+          setMode(lastPausedModeRef.current);
+          ytPlayer.play();
+          syncProgressAnchor(
+            progressAnchorRef.current.baseMs,
+            progressAnchorRef.current.durationMs,
+            true
+          );
+        } else {
+          const nextPausedMode =
+            prevMode === 'PLAYING_PODCAST' ? 'PLAYING_PODCAST' : 'PLAYING_MUSIC';
+          lastPausedModeRef.current = nextPausedMode;
+          setLastActiveMode(nextPausedMode);
+          setMode('PAUSED');
+          ytPlayer.pause();
+          const snap = ytPlayer.getSnapshot();
+          syncProgressAnchor(snap.positionMs, snap.durationMs, false);
+        }
+        return;
+      }
+
       const deviceId = deviceIdRef.current;
       if (prevMode === 'PAUSED') {
         setMode(lastPausedModeRef.current);
@@ -570,8 +857,10 @@ export function useRadioEngine(
           await resumePlayback(deviceId);
         }
       } else {
-        lastPausedModeRef.current =
+        const nextPausedMode =
           prevMode === 'PLAYING_PODCAST' ? 'PLAYING_PODCAST' : 'PLAYING_MUSIC';
+        lastPausedModeRef.current = nextPausedMode;
+        setLastActiveMode(nextPausedMode);
         setMode('PAUSED');
         const handledLocally = isUsingWebPlayer() ? await pauseWebPlayer() : false;
         if (!handledLocally) {
@@ -582,7 +871,7 @@ export function useRadioEngine(
       setMode(prevMode);
       setError(err instanceof Error ? err.message : 'Error al pausar o reanudar.');
     }
-  }, [station, startStation, isUsingWebPlayer, resumeWebPlayer, pauseWebPlayer]);
+  }, [station, startStation, isUsingWebPlayer, resumeWebPlayer, pauseWebPlayer, syncProgressAnchor, ytPlayer]);
 
   const playPlayback = useCallback(async () => {
     if (!station) return;
@@ -593,8 +882,18 @@ export function useRadioEngine(
         await startStation();
         return;
       }
-      const deviceId = deviceIdRef.current;
       if (prevMode === 'PAUSED') {
+        if (activeProviderRef.current === 'youtube') {
+          setMode(lastPausedModeRef.current);
+          ytPlayer.play();
+          syncProgressAnchor(
+            progressAnchorRef.current.baseMs,
+            progressAnchorRef.current.durationMs,
+            true
+          );
+          return;
+        }
+        const deviceId = deviceIdRef.current;
         setMode(lastPausedModeRef.current);
         const handledLocally = isUsingWebPlayer() ? await resumeWebPlayer() : false;
         if (!handledLocally) {
@@ -608,17 +907,41 @@ export function useRadioEngine(
       setMode(prevMode);
       setError(err instanceof Error ? err.message : 'Error al reproducir.');
     }
-  }, [station, startStation, isUsingWebPlayer, resumeWebPlayer]);
+  }, [station, startStation, isUsingWebPlayer, resumeWebPlayer, syncProgressAnchor, ytPlayer]);
 
   const pausePlaybackOnly = useCallback(async () => {
     if (!station) return;
     setError(null);
     const prevMode = modeRef.current;
     try {
+      if (activeProviderRef.current === 'youtube') {
+        if (prevMode === 'PLAYING_MUSIC' || prevMode === 'PLAYING_PODCAST') {
+          const nextPausedMode =
+            prevMode === 'PLAYING_PODCAST' ? 'PLAYING_PODCAST' : 'PLAYING_MUSIC';
+          lastPausedModeRef.current = nextPausedMode;
+          setLastActiveMode(nextPausedMode);
+          setMode('PAUSED');
+          ytPlayer.pause();
+          const snap = ytPlayer.getSnapshot();
+          syncProgressAnchor(snap.positionMs, snap.durationMs, false);
+        } else if (prevMode === 'PAUSED') {
+          setMode(lastPausedModeRef.current);
+          ytPlayer.play();
+          syncProgressAnchor(
+            progressAnchorRef.current.baseMs,
+            progressAnchorRef.current.durationMs,
+            true
+          );
+        }
+        return;
+      }
+
       const deviceId = deviceIdRef.current;
       if (prevMode === 'PLAYING_MUSIC' || prevMode === 'PLAYING_PODCAST') {
-        lastPausedModeRef.current =
+        const nextPausedMode =
           prevMode === 'PLAYING_PODCAST' ? 'PLAYING_PODCAST' : 'PLAYING_MUSIC';
+        lastPausedModeRef.current = nextPausedMode;
+        setLastActiveMode(nextPausedMode);
         setMode('PAUSED');
         const handledLocally = isUsingWebPlayer() ? await pauseWebPlayer() : false;
         if (!handledLocally) {
@@ -635,7 +958,7 @@ export function useRadioEngine(
       setMode(prevMode);
       setError(err instanceof Error ? err.message : 'Error al pausar.');
     }
-  }, [station, isUsingWebPlayer, pauseWebPlayer, resumeWebPlayer]);
+  }, [station, isUsingWebPlayer, pauseWebPlayer, resumeWebPlayer, syncProgressAnchor, ytPlayer]);
 
   const stopPlayback = useCallback(async () => {
     setError(null);
@@ -644,22 +967,45 @@ export function useRadioEngine(
     setMode('IDLE');
     setCutPoint(null);
     if (wasPlaying) {
-      const handledLocally = isUsingWebPlayer() ? await pauseWebPlayer() : false;
-      if (!handledLocally) {
-        await pausePlayback(deviceIdRef.current).catch(() => undefined);
+      if (activeProviderRef.current === 'youtube') {
+        ytPlayer.stop();
+      } else {
+        const handledLocally = isUsingWebPlayer() ? await pauseWebPlayer() : false;
+        if (!handledLocally) {
+          await pausePlayback(deviceIdRef.current).catch(() => undefined);
+        }
       }
     }
-  }, [isUsingWebPlayer, pauseWebPlayer]);
+  }, [isUsingWebPlayer, pauseWebPlayer, ytPlayer]);
 
   const previousTrack = useCallback(async () => {
     if (!station) return;
     setError(null);
     try {
+      if (activeProviderRef.current === 'youtube') {
+        const snap = ytPlayer.getSnapshot();
+        if (snap.positionMs > 3000 || modeRef.current !== 'PLAYING_MUSIC' || trackIndexRef.current <= 0) {
+          ytPlayer.seekTo(0);
+          syncProgressAnchor(0, snap.durationMs, true);
+          return;
+        }
+        const prevIdx = Math.max(0, trackIndexRef.current - 1);
+        const prevTrack = musicBlockRef.current[prevIdx];
+        const videoId = prevTrack ? extractYouTubeVideoIdFromUri(prevTrack.uri) : null;
+        if (prevTrack && videoId) {
+          await ytPlayer.loadAndPlay(videoId, 0);
+          activeYouTubeItemRef.current = prevTrack;
+          setCurrentTrackIndex(prevIdx);
+          setPlayback(buildYouTubePlaybackState(prevTrack, ytPlayer.getSnapshot(), station.shufflePlaylist));
+          syncProgressAnchor(0, prevTrack.duration_ms, true);
+        }
+        return;
+      }
       await skipToPrevious(deviceIdRef.current);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo volver a la pista anterior.');
     }
-  }, [station]);
+  }, [station, syncProgressAnchor, ytPlayer]);
 
   const seekTo = useCallback(async (positionMs: number) => {
     if (!station) return;
@@ -681,6 +1027,10 @@ export function useRadioEngine(
     }
 
     try {
+      if (activeProviderRef.current === 'youtube') {
+        ytPlayer.seekTo(clamped);
+        return;
+      }
       const handledLocally = isUsingWebPlayer() ? await seekWebPlayer(clamped) : false;
       if (!handledLocally) {
         await seekToPosition(clamped, deviceIdRef.current);
@@ -688,13 +1038,15 @@ export function useRadioEngine(
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo adelantar/retroceder.');
     }
-  }, [station, playback?.item?.duration_ms, syncProgressAnchor, isUsingWebPlayer, seekWebPlayer]);
+  }, [station, playback?.item?.duration_ms, syncProgressAnchor, isUsingWebPlayer, seekWebPlayer, ytPlayer]);
 
   const setVolume = useCallback(
     async (volumePercent: number) => {
       const clamped = Math.max(0, Math.min(100, Math.round(volumePercent)));
       try {
-        if (webDeviceId && (deviceIdRef.current === webDeviceId || !deviceIdRef.current)) {
+        if (activeProviderRef.current === 'youtube') {
+          ytPlayer.setVolume(clamped);
+        } else if (webDeviceId && (deviceIdRef.current === webDeviceId || !deviceIdRef.current)) {
           await setWebPlayerVolume(clamped);
           void setPlaybackVolume(clamped, webDeviceId).catch(() => undefined);
         } else {
@@ -709,11 +1061,15 @@ export function useRadioEngine(
         setError(err instanceof Error ? err.message : 'No se pudo cambiar el volumen.');
       }
     },
-    [setWebPlayerVolume, webDeviceId]
+    [setWebPlayerVolume, webDeviceId, ytPlayer]
   );
 
   const toggleShuffle = useCallback(async () => {
     const nextState = !(playback?.shuffle_state ?? station?.shufflePlaylist ?? false);
+    if (activeProviderRef.current === 'youtube') {
+      setPlayback((prev) => (prev ? { ...prev, shuffle_state: nextState } : prev));
+      return;
+    }
     try {
       await setShuffle(nextState, deviceIdRef.current);
       setPlayback((prev) => (prev ? { ...prev, shuffle_state: nextState } : prev));
@@ -726,6 +1082,10 @@ export function useRadioEngine(
     const current = playback?.repeat_state ?? 'off';
     const next: 'off' | 'context' | 'track' =
       current === 'off' ? 'context' : current === 'context' ? 'track' : 'off';
+    if (activeProviderRef.current === 'youtube') {
+      setPlayback((prev) => (prev ? { ...prev, repeat_state: next } : prev));
+      return;
+    }
     try {
       await setRepeatMode(next, deviceIdRef.current);
       setPlayback((prev) => (prev ? { ...prev, repeat_state: next } : prev));
@@ -758,8 +1118,13 @@ export function useRadioEngine(
       let songCount = station.songsBetweenPodcasts;
       // Si estábamos escuchando podcast, guardamos el progreso actual y usamos la tanda entre segmentos
       if (modeRef.current === 'PLAYING_PODCAST' && episodeRef.current) {
-        const latestPlayback = await getPlaybackState().catch(() => null);
-        const posMs = latestPlayback?.progress_ms ?? episodeRef.current.positionMs;
+        let posMs = episodeRef.current.positionMs;
+        if (activeProviderRef.current === 'youtube') {
+          posMs = ytPlayer.getSnapshot().positionMs || posMs;
+        } else {
+          const latestPlayback = await getPlaybackState().catch(() => null);
+          posMs = latestPlayback?.progress_ms ?? posMs;
+        }
         const progress = getStationProgress(station.id);
 
         if (isEpisodeNearEnd(posMs, episodeRef.current.durationMs)) {
@@ -797,7 +1162,7 @@ export function useRadioEngine(
       transitionLockRef.current = false;
       setIsLoading(false);
     }
-  }, [station, startMusicBlock]);
+  }, [station, startMusicBlock, ytPlayer]);
 
   const skipCurrentTrack = useCallback(async () => {
     if (!station) return;
@@ -811,7 +1176,26 @@ export function useRadioEngine(
         const nextIdx = currentTrackIndex + 1;
         if (nextIdx >= blockLen) {
           await switchToPodcastNow();
+        } else if (activeProviderRef.current === 'youtube') {
+          const nextTrack = currentMusicBlock[nextIdx];
+          const videoId = nextTrack ? extractYouTubeVideoIdFromUri(nextTrack.uri) : null;
+          if (!nextTrack || !videoId) {
+            await switchToPodcastNow();
+            return;
+          }
+          await ytPlayer.loadAndPlay(videoId, 0);
+          activeYouTubeItemRef.current = nextTrack;
+          setCurrentTrackIndex(nextIdx);
+          setPlayback(
+            buildYouTubePlaybackState(nextTrack, ytPlayer.getSnapshot(), station.shufflePlaylist)
+          );
+          syncProgressAnchor(0, nextTrack.duration_ms, true);
         } else {
+          const targetTrack = currentMusicBlock[nextIdx];
+          if (targetTrack) {
+            pendingTrackUriRef.current = { uri: targetTrack.uri, until: Date.now() + 5000 };
+            syncProgressAnchor(0, targetTrack.duration_ms, true);
+          }
           await skipToNext(deviceIdRef.current);
           setCurrentTrackIndex(nextIdx);
         }
@@ -902,6 +1286,37 @@ export function useRadioEngine(
     [station, switchToPodcastNow]
   );
 
+  const skipCurrentPodcast = useCallback(async () => {
+    if (!station || transitionLockRef.current) return;
+    setIsLoading(true);
+    setError(null);
+    transitionLockRef.current = true;
+    try {
+      const progress = getStationProgress(station.id);
+      const targetEpisodeId =
+        episodeRef.current?.episodeId ?? progress.activeEpisode?.episodeId ?? null;
+
+      if (targetEpisodeId) {
+        const nextProgress = skipEpisodeInProgress(progress, targetEpisodeId);
+        saveStationProgress(station.id, nextProgress);
+        episodeRef.current = null;
+        setCurrentEpisode(null);
+        cutPointRef.current = null;
+        setCutPoint(null);
+        if (cachedShowsRef.current?.stationId === station.id) {
+          setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+        }
+      }
+
+      await startMusicBlock(station, undefined, station.songsBetweenPodcasts);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo saltar el podcast.');
+    } finally {
+      transitionLockRef.current = false;
+      setIsLoading(false);
+    }
+  }, [station, startMusicBlock]);
+
   const playSpecificEpisode = useCallback(
     async (candidate: EpisodeCandidate, startMsOverride?: number) => {
       if (!station) return;
@@ -924,9 +1339,403 @@ export function useRadioEngine(
     [station, startPodcastBlock]
   );
 
+  const playSpecificTrack = useCallback(
+    async (
+      track: SpotifyTrack | null,
+      blockReason?: 'intro' | 'between_segments' | 'between_podcasts'
+    ) => {
+      if (!station) return;
+      if (!track) {
+        if (modeRef.current === 'PLAYING_PODCAST') {
+          await switchToMusicNow();
+        } else {
+          await startMusicBlock(station);
+        }
+        return;
+      }
+
+      setIsLoading(true);
+      setError(null);
+      transitionLockRef.current = true;
+      try {
+        const trackProvider: MediaProvider =
+          track.provider ?? (extractYouTubeVideoIdFromUri(track.uri) ? 'youtube' : 'spotify');
+
+        if (trackProvider === 'youtube') {
+          const isMusicContext =
+            modeRef.current === 'PLAYING_MUSIC' ||
+            (modeRef.current === 'PAUSED' && lastPausedModeRef.current === 'PLAYING_MUSIC');
+          const existingIdx = isMusicContext
+            ? musicBlockRef.current.findIndex(
+                (t) => t.uri === track.uri || (track.id && t.id === track.id)
+              )
+            : -1;
+
+          const videoId = extractYouTubeVideoIdFromUri(track.uri) ?? track.id;
+          await pauseOtherProvider('youtube');
+
+          if (existingIdx >= 0) {
+            await ytPlayer.loadAndPlay(videoId, 0);
+            activeProviderRef.current = 'youtube';
+            setActiveProvider('youtube');
+            activeYouTubeItemRef.current = track;
+            setCurrentTrackIndex(existingIdx);
+            lastPausedModeRef.current = 'PLAYING_MUSIC';
+            setLastActiveMode('PLAYING_MUSIC');
+            setMode('PLAYING_MUSIC');
+            syncProgressAnchor(0, track.duration_ms, true);
+            setPlayback(
+              buildYouTubePlaybackState(track, ytPlayer.getSnapshot(), station.shufflePlaylist)
+            );
+            return;
+          }
+
+          if (modeRef.current === 'PLAYING_PODCAST' && episodeRef.current) {
+            const posMs =
+              activeProviderRef.current === 'youtube'
+                ? ytPlayer.getSnapshot().positionMs || episodeRef.current.positionMs
+                : (await getPlaybackState().catch(() => null))?.progress_ms ??
+                  episodeRef.current.positionMs;
+            const progress = getStationProgress(station.id);
+            if (isEpisodeNearEnd(posMs, episodeRef.current.durationMs)) {
+              const nextProgress: StationProgress = {
+                ...progress,
+                activeEpisode: null,
+                completedEpisodeIds: Array.from(
+                  new Set([...progress.completedEpisodeIds, episodeRef.current.episodeId])
+                ),
+              };
+              saveStationProgress(station.id, nextProgress);
+              setCurrentEpisode(null);
+              setCutPoint(null);
+            } else {
+              const updatedEp: ActiveEpisodeState = { ...episodeRef.current, positionMs: posMs };
+              saveStationProgress(station.id, { ...progress, activeEpisode: updatedEp });
+              setCurrentEpisode(updatedEp);
+            }
+          }
+
+          const { tracks, progress } = await loadStationMedia(station, false);
+          const songCount = Math.max(
+            1,
+            blockReason === 'between_segments'
+              ? station.songsBetweenSegments
+              : station.songsBetweenPodcasts
+          );
+          activeMusicBlockTargetCountRef.current = songCount;
+
+          let blockTracks: SpotifyTrack[] = [track];
+          let updatedRecentUris = Array.from(new Set([...progress.recentTrackUris, track.uri]));
+          if (songCount > 1) {
+            const remainingPool = tracks.filter((t) => t.uri !== track.uri);
+            if (remainingPool.length > 0) {
+              const extra = pickMusicBlock(
+                remainingPool,
+                songCount - 1,
+                updatedRecentUris,
+                station.shufflePlaylist
+              );
+              blockTracks = [track, ...extra.tracks];
+              updatedRecentUris = Array.from(new Set([...extra.updatedRecentUris, track.uri]));
+            }
+          }
+
+          saveStationProgress(station.id, { ...progress, recentTrackUris: updatedRecentUris });
+
+          await ytPlayer.loadAndPlay(videoId, 0);
+          activeProviderRef.current = 'youtube';
+          setActiveProvider('youtube');
+          activeYouTubeItemRef.current = track;
+          contextPlayedUrisRef.current = [];
+          setCurrentMusicBlock(blockTracks);
+          setCurrentTrackIndex(0);
+          setCutPoint(null);
+          lastPausedModeRef.current = 'PLAYING_MUSIC';
+          setLastActiveMode('PLAYING_MUSIC');
+          setMode('PLAYING_MUSIC');
+          syncProgressAnchor(0, track.duration_ms, true);
+          setPlayback(
+            buildYouTubePlaybackState(track, ytPlayer.getSnapshot(), station.shufflePlaylist)
+          );
+          return;
+        }
+
+        const deviceId = await ensureDevice();
+        await pauseOtherProvider('spotify');
+        activeProviderRef.current = 'spotify';
+        setActiveProvider('spotify');
+        activeYouTubeItemRef.current = null;
+        const isMusicContext =
+          modeRef.current === 'PLAYING_MUSIC' ||
+          (modeRef.current === 'PAUSED' && lastPausedModeRef.current === 'PLAYING_MUSIC');
+        const existingIdx = isMusicContext
+          ? musicBlockRef.current.findIndex((t) => t.uri === track.uri || (track.id && t.id === track.id))
+          : -1;
+
+        if (existingIdx >= 0) {
+          await runPlayWithActivation(deviceId, 'música (URIs)', (targetId) =>
+            playUris({
+              deviceId: targetId,
+              uris: musicBlockRef.current.slice(existingIdx).map((t) => t.uri),
+            })
+          );
+          pendingTrackUriRef.current = { uri: track.uri, until: Date.now() + 4000 };
+          setCurrentTrackIndex(existingIdx);
+          lastPausedModeRef.current = 'PLAYING_MUSIC';
+          setLastActiveMode('PLAYING_MUSIC');
+          setMode('PLAYING_MUSIC');
+          syncProgressAnchor(0, track.duration_ms, true);
+          setPlayback((prev) =>
+            prev ? { ...prev, is_playing: true, progress_ms: 0, item: track } : prev
+          );
+          return;
+        }
+
+        // Saltar desde IDLE, PLAYING_PODCAST, un bloque futuro o historial
+        if (modeRef.current === 'PLAYING_PODCAST' && episodeRef.current) {
+          const latestPlayback = await getPlaybackState().catch(() => null);
+          const posMs = latestPlayback?.progress_ms ?? episodeRef.current.positionMs;
+          const progress = getStationProgress(station.id);
+          if (isEpisodeNearEnd(posMs, episodeRef.current.durationMs)) {
+            const nextProgress: StationProgress = {
+              ...progress,
+              activeEpisode: null,
+              completedEpisodeIds: Array.from(
+                new Set([...progress.completedEpisodeIds, episodeRef.current.episodeId])
+              ),
+            };
+            saveStationProgress(station.id, nextProgress);
+            setCurrentEpisode(null);
+            setCutPoint(null);
+            if (cachedShowsRef.current?.stationId === station.id) {
+              setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+            }
+          } else {
+            const updatedEp: ActiveEpisodeState = {
+              ...episodeRef.current,
+              positionMs: posMs,
+            };
+            saveStationProgress(station.id, {
+              ...progress,
+              activeEpisode: updatedEp,
+            });
+            setCurrentEpisode(updatedEp);
+          }
+        }
+
+        const { tracks, progress } = await loadStationMedia(station, false);
+        const songCount = Math.max(
+          1,
+          blockReason === 'between_segments'
+            ? station.songsBetweenSegments
+            : station.songsBetweenPodcasts
+        );
+        activeMusicBlockTargetCountRef.current = songCount;
+
+        let blockTracks: SpotifyTrack[] = [track];
+        let updatedRecentUris = Array.from(new Set([...progress.recentTrackUris, track.uri]));
+        if (songCount > 1) {
+          const remainingPool = tracks.filter((t) => t.uri !== track.uri);
+          if (remainingPool.length > 0) {
+            const extra = pickMusicBlock(
+              remainingPool,
+              songCount - 1,
+              updatedRecentUris,
+              station.shufflePlaylist
+            );
+            blockTracks = [track, ...extra.tracks];
+            updatedRecentUris = Array.from(new Set([...extra.updatedRecentUris, track.uri]));
+          }
+        }
+
+        saveStationProgress(station.id, {
+          ...progress,
+          recentTrackUris: updatedRecentUris,
+        });
+
+        await runPlayWithActivation(deviceId, 'música (URIs)', (targetId) =>
+          playUris({
+            deviceId: targetId,
+            uris: blockTracks.map((t) => t.uri),
+          })
+        );
+
+        pendingTrackUriRef.current = { uri: track.uri, until: Date.now() + 4000 };
+        contextPlayedUrisRef.current = [];
+        setCurrentMusicBlock(blockTracks);
+        setCurrentTrackIndex(0);
+        setCutPoint(null);
+        lastPausedModeRef.current = 'PLAYING_MUSIC';
+        setLastActiveMode('PLAYING_MUSIC');
+        setMode('PLAYING_MUSIC');
+        syncProgressAnchor(0, track.duration_ms, true);
+        setPlayback((prev) =>
+          prev ? { ...prev, is_playing: true, progress_ms: 0, item: track } : prev
+        );
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'No se pudo reproducir la canción.');
+      } finally {
+        transitionLockRef.current = false;
+        setIsLoading(false);
+      }
+    },
+    [
+      station,
+      ensureDevice,
+      loadStationMedia,
+      runPlayWithActivation,
+      startMusicBlock,
+      switchToMusicNow,
+      syncProgressAnchor,
+    ]
+  );
+
+  // Callback cuando termina un video en YouTube Audio Player
+  youtubeEndedHandlerRef.current = () => {
+    const activeStation = stationRef.current;
+    if (!activeStation || transitionLockRef.current) return;
+    if (activeProviderRef.current !== 'youtube') return;
+
+    void (async () => {
+      transitionLockRef.current = true;
+      try {
+        if (modeRef.current === 'PLAYING_MUSIC') {
+          const block = musicBlockRef.current;
+          const nextIdx = trackIndexRef.current + 1;
+          if (nextIdx < block.length) {
+            const nextTrack = block[nextIdx];
+            const videoId = extractYouTubeVideoIdFromUri(nextTrack.uri);
+            if (videoId) {
+              await ytPlayer.loadAndPlay(videoId, 0);
+              activeYouTubeItemRef.current = nextTrack;
+              setCurrentTrackIndex(nextIdx);
+              setPlayback(
+                buildYouTubePlaybackState(
+                  nextTrack,
+                  ytPlayer.getSnapshot(),
+                  activeStation.shufflePlaylist
+                )
+              );
+              syncProgressAnchor(0, nextTrack.duration_ms, true);
+              return;
+            }
+          }
+          await startPodcastBlock(activeStation);
+        } else if (modeRef.current === 'PLAYING_PODCAST') {
+          const ep = episodeRef.current;
+          if (ep) {
+            const latest = getStationProgress(activeStation.id);
+            saveStationProgress(activeStation.id, {
+              ...latest,
+              activeEpisode: null,
+              completedEpisodeIds: Array.from(
+                new Set([...latest.completedEpisodeIds, ep.episodeId])
+              ),
+            });
+            setCurrentEpisode(null);
+          }
+          await startMusicBlock(activeStation, undefined, activeStation.songsBetweenPodcasts);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Error al avanzar en YouTube.');
+      } finally {
+        transitionLockRef.current = false;
+      }
+    })();
+  };
+
+  // Reemplaza en el lugar un video no embebible sin romper la estructura de tanda musical / podcast
+  youtubeEmbedErrorHandlerRef.current = (failedUri?: string) => {
+    const activeStation = stationRef.current;
+    if (!activeStation || transitionLockRef.current) return;
+    if (activeProviderRef.current !== 'youtube') return;
+
+    void (async () => {
+      transitionLockRef.current = true;
+      try {
+        if (modeRef.current === 'PLAYING_MUSIC') {
+          const blockedSet = new Set(loadUnembeddableUris());
+          if (failedUri) blockedSet.add(failedUri);
+
+          const allTracks = cachedTracksRef.current?.tracks ?? [];
+          const block = [...musicBlockRef.current];
+          const currentIdx = Math.min(Math.max(0, trackIndexRef.current), Math.max(0, block.length - 1));
+          const inBlockUris = new Set(block.map((t) => t.uri));
+          const progress = getStationProgress(activeStation.id);
+          const recentSet = new Set(progress.recentTrackUris);
+
+          let candidates = allTracks.filter(
+            (t) => !blockedSet.has(t.uri) && !inBlockUris.has(t.uri) && !recentSet.has(t.uri)
+          );
+          if (candidates.length === 0) {
+            candidates = allTracks.filter((t) => !blockedSet.has(t.uri) && !inBlockUris.has(t.uri));
+          }
+          if (candidates.length === 0) {
+            candidates = allTracks.filter((t) => !blockedSet.has(t.uri));
+          }
+
+          if (candidates.length === 0) {
+            setError('No quedan canciones embebibles en esta playlist de YouTube.');
+            return;
+          }
+
+          const replacement = activeStation.shufflePlaylist
+            ? candidates[Math.floor(Math.random() * candidates.length)]
+            : candidates[0];
+          const videoId = extractYouTubeVideoIdFromUri(replacement.uri);
+          if (!videoId) {
+            setError('Video de reemplazo inválido en la playlist de YouTube.');
+            return;
+          }
+
+          if (block.length > 0) {
+            block[currentIdx] = replacement;
+          } else {
+            block.push(replacement);
+          }
+
+          saveStationProgress(activeStation.id, {
+            ...progress,
+            recentTrackUris: [...progress.recentTrackUris, replacement.uri],
+          });
+
+          await ytPlayer.loadAndPlay(videoId, 0);
+          activeYouTubeItemRef.current = replacement;
+          setCurrentMusicBlock(block);
+          setPlayback(
+            buildYouTubePlaybackState(
+              replacement,
+              ytPlayer.getSnapshot(),
+              activeStation.shufflePlaylist
+            )
+          );
+          syncProgressAnchor(0, replacement.duration_ms, true);
+        } else if (modeRef.current === 'PLAYING_PODCAST') {
+          const ep = episodeRef.current;
+          if (ep) {
+            const latest = getStationProgress(activeStation.id);
+            saveStationProgress(activeStation.id, {
+              ...latest,
+              activeEpisode: null,
+              completedEpisodeIds: Array.from(
+                new Set([...latest.completedEpisodeIds, ep.episodeId])
+              ),
+            });
+            setCurrentEpisode(null);
+          }
+          await startPodcastBlock(activeStation);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Error al reemplazar video de YouTube.');
+      } finally {
+        transitionLockRef.current = false;
+      }
+    })();
+  };
+
   // Polling en segundo plano con Web Worker cada 2 segundos
   useEffect(() => {
-    if (!isAuthenticated || !station) return;
+    if (!hasAnyProvider || !station) return;
     if (mode !== 'PLAYING_MUSIC' && mode !== 'PLAYING_PODCAST' && mode !== 'PAUSED') return;
 
     const stopInterval = createBackgroundInterval(() => {
@@ -936,6 +1745,98 @@ export function useRadioEngine(
 
       void (async () => {
         try {
+          if (activeProviderRef.current === 'youtube') {
+            const snap = ytPlayer.getSnapshot();
+            const ytState = buildYouTubePlaybackState(
+              activeYouTubeItemRef.current,
+              snap,
+              activeStation.shufflePlaylist
+            );
+            setPlayback(ytState);
+
+            const currentMode = modeRef.current;
+            if (currentMode === 'PAUSED') {
+              const dur =
+                activeYouTubeItemRef.current?.duration_ms ??
+                episodeRef.current?.durationMs ??
+                snap.durationMs;
+              syncProgressAnchor(snap.positionMs, dur, snap.isPlaying);
+              return;
+            }
+
+            if (currentMode === 'PLAYING_MUSIC') {
+              const dur = activeYouTubeItemRef.current?.duration_ms ?? snap.durationMs;
+              syncProgressAnchor(snap.positionMs, dur, snap.isPlaying);
+              return;
+            }
+
+            if (currentMode === 'PLAYING_PODCAST') {
+              const ep = episodeRef.current;
+              const activeCut = cutPointRef.current;
+              if (!ep || !activeCut) return;
+
+              const progressMs = snap.positionMs;
+              const dur = ep.durationMs > 0 ? ep.durationMs : snap.durationMs;
+              syncProgressAnchor(progressMs, dur, snap.isPlaying);
+
+              const updatedEp: ActiveEpisodeState = { ...ep, positionMs: progressMs };
+              setCurrentEpisode(updatedEp);
+              const stored = getStationProgress(activeStation.id);
+              saveStationProgress(activeStation.id, {
+                ...stored,
+                activeEpisode: updatedEp,
+              });
+
+              const reachedEpisodeEnd =
+                (dur > 0 && progressMs >= dur - 3000) || snap.isEnded;
+              const reachedCutPoint =
+                snap.isPlaying && progressMs >= activeCut.cutAtMs - 1500;
+
+              if (reachedEpisodeEnd || (activeCut.reason === 'episode_end' && reachedCutPoint)) {
+                transitionLockRef.current = true;
+                try {
+                  const latest = getStationProgress(activeStation.id);
+                  saveStationProgress(activeStation.id, {
+                    ...latest,
+                    activeEpisode: null,
+                    completedEpisodeIds: Array.from(
+                      new Set([...latest.completedEpisodeIds, ep.episodeId])
+                    ),
+                  });
+                  setCurrentEpisode(null);
+                  await startMusicBlock(
+                    activeStation,
+                    undefined,
+                    activeStation.songsBetweenPodcasts
+                  );
+                } finally {
+                  transitionLockRef.current = false;
+                }
+              } else if (reachedCutPoint) {
+                transitionLockRef.current = true;
+                try {
+                  const nextPosMs = Math.max(progressMs, activeCut.cutAtMs);
+                  const advancedEp: ActiveEpisodeState = { ...ep, positionMs: nextPosMs };
+                  const latest = getStationProgress(activeStation.id);
+                  saveStationProgress(activeStation.id, {
+                    ...latest,
+                    activeEpisode: advancedEp,
+                  });
+                  setCurrentEpisode(advancedEp);
+                  await startMusicBlock(
+                    activeStation,
+                    undefined,
+                    activeStation.songsBetweenSegments
+                  );
+                } finally {
+                  transitionLockRef.current = false;
+                }
+              }
+            }
+            return;
+          }
+
+          if (!isSpotifyActive) return;
           const state = await getPlaybackState();
           if (!state) return;
           setPlayback(state);
@@ -981,13 +1882,27 @@ export function useRadioEngine(
               return;
             }
 
-            const idxInBlock = currentUri ? block.findIndex((t) => t.uri === currentUri) : -1;
+            const idxInBlock = findTrackIndexInBlock(block, state.item);
+
+            if (pendingTrackUriRef.current) {
+              if (Date.now() < pendingTrackUriRef.current.until) {
+                const targetUri = pendingTrackUriRef.current.uri;
+                const matchedPending =
+                  currentUri === targetUri ||
+                  (idxInBlock >= 0 && block[idxInBlock]?.uri === targetUri);
+                if (!matchedPending) {
+                  return;
+                }
+              }
+              pendingTrackUriRef.current = null;
+            }
+
             if (idxInBlock >= 0) {
               setCurrentTrackIndex(idxInBlock);
             }
 
             const lastTrack = block[block.length - 1];
-            const isLastTrack = currentUri === lastTrack.uri;
+            const isLastTrack = idxInBlock === block.length - 1 || currentUri === lastTrack.uri;
 
             const finishedLastTrack =
               (isLastTrack && state.is_playing && durationMs > 0 && remainingMs <= 2800) ||
@@ -1081,7 +1996,7 @@ export function useRadioEngine(
     }, 2000);
 
     return stopInterval;
-  }, [isAuthenticated, station?.id, mode, startMusicBlock, startPodcastBlock, syncProgressAnchor]);
+  }, [hasAnyProvider, isSpotifyActive, station?.id, mode, startMusicBlock, startPodcastBlock, syncProgressAnchor, ytPlayer]);
 
   // Interpolación local cada 500ms para que la barra de progreso avance fluido entre polls
   useEffect(() => {
@@ -1104,9 +2019,12 @@ export function useRadioEngine(
   const rundown = useMemo(() => {
     if (!station) return [];
     const progress = getStationProgress(station.id);
-    return buildRadioRundown({
+    const blockedSet = new Set(unembeddableUris);
+    const raw = buildRadioRundown({
       station,
       mode,
+      lastActiveMode,
+      currentPlaybackItem: playback?.item ?? null,
       playlistTracks,
       currentMusicBlock,
       currentTrackIndex,
@@ -1116,9 +2034,22 @@ export function useRadioEngine(
       rundownMode,
       playedHistory: sessionHistory,
     });
+    if (blockedSet.size === 0) return raw;
+    return raw.map((item) => {
+      if (item.kind === 'music') {
+        const blocked =
+          (item.track?.uri ? blockedSet.has(item.track.uri) : false) ||
+          item.track?.is_playable === false;
+        return blocked ? { ...item, isUnembeddable: true } : item;
+      }
+      const blocked = blockedSet.has(item.episode.uri);
+      return blocked ? { ...item, isUnembeddable: true } : item;
+    });
   }, [
     station,
     mode,
+    lastActiveMode,
+    playback?.item,
     playlistTracks,
     currentMusicBlock,
     currentTrackIndex,
@@ -1126,10 +2057,13 @@ export function useRadioEngine(
     upcomingEpisodes,
     rundownMode,
     sessionHistory,
+    unembeddableUris,
   ]);
 
   return {
     mode,
+    lastActiveMode,
+    activeProvider,
     playback,
     devices,
     selectedDeviceId,
@@ -1159,8 +2093,10 @@ export function useRadioEngine(
     switchToMusicNow,
     switchToPodcastNow,
     skipCurrentTrack,
+    skipCurrentPodcast,
     markEpisodeCompletedAndNext,
     playSpecificEpisode,
+    playSpecificTrack,
     refreshEpisodes,
     refreshDevices,
     selectDevice,

@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import { formatMs } from '../../engine/chapterParser';
+import type { SpotifyTrack } from '../../spotify/types';
 import type {
   EpisodeCandidate,
   RadioMode,
@@ -23,9 +24,16 @@ interface WinampPlaylistWindowProps {
   onExportStations: () => void;
   onImportStations: (file: File) => void;
   onPlayEpisode: (ep: EpisodeCandidate, startMsOverride?: number) => void;
+  onPlayTrack: (
+    track: SpotifyTrack | null,
+    blockReason?: 'intro' | 'between_segments' | 'between_podcasts'
+  ) => void;
   onMarkEpisodeDone: (episodeId: string) => void;
+  isTouchMode?: boolean;
   onSwitchToMusic: () => void;
   onSwitchToPodcast: () => void;
+  hasActiveEpisode: boolean;
+  onSkipPodcast: () => void;
   onRefreshEpisodes: () => void;
   onToggleStations: () => void;
   onTogglePip: () => void;
@@ -43,7 +51,7 @@ type PopupKind = 'ADD' | 'SEL' | 'MISC' | 'LIST' | null;
 export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
   station,
   stations,
-  mode,
+  mode: _mode,
   rundown,
   currentDurationMs,
   currentProgressMs,
@@ -56,9 +64,13 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
   onExportStations,
   onImportStations,
   onPlayEpisode,
+  onPlayTrack,
   onMarkEpisodeDone,
+  isTouchMode = false,
   onSwitchToMusic,
   onSwitchToPodcast,
+  hasActiveEpisode,
+  onSkipPodcast,
   onRefreshEpisodes,
   onToggleStations,
   onTogglePip,
@@ -86,14 +98,16 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
 
   const selectedItem = rundown.find((r) => r.key === selectedKey) ?? null;
 
-  const handleRowDoubleClick = (item: RundownItem) => {
+  const playItem = (item: RundownItem) => {
     if (item.kind === 'podcast_segment') {
       onPlayEpisode(item.episode, item.segment.startMs);
-    } else if (mode === 'IDLE' || mode === 'ERROR' || mode === 'PAUSED') {
-      onPlay();
-    } else if (mode === 'PLAYING_PODCAST') {
-      onSwitchToMusic();
+    } else {
+      onPlayTrack(item.track, item.blockReason);
     }
+  };
+
+  const handleRowDoubleClick = (item: RundownItem) => {
+    playItem(item);
   };
 
   const handleRemClick = () => {
@@ -122,11 +136,15 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
 
   return (
     <div
-      className="winamp-window"
-      style={{ height: shaded ? 14 : 158, overflow: shaded ? 'hidden' : 'visible' }}
+      className={
+        shaded
+          ? 'winamp-window shrink-0'
+          : 'winamp-window flex flex-col flex-1 min-h-[158px]'
+      }
+      style={shaded ? { height: 14, overflow: 'hidden' } : { overflow: 'visible' }}
     >
       {/* Titlebar */}
-      <div className="winamp-titlebar">
+      <div className="winamp-titlebar shrink-0">
         <div className="winamp-titlebar-bars" />
         <span className="winamp-titlebar-text">WINAMP PLAYLIST</span>
         <div className="winamp-titlebar-bars" />
@@ -149,16 +167,15 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
       </div>
 
       {!shaded && (
-        <div className="relative" style={{ width: 273, height: 142 }}>
+        <div
+          className="relative flex-1 min-h-0 flex flex-col"
+          style={{ width: 273, padding: '4px 8px', gap: 4 }}
+        >
           {/* Black Playlist LCD Area */}
           <div
-            className="winamp-lcd winamp-scrollbar overflow-y-auto"
+            className="winamp-lcd winamp-scrollbar overflow-y-auto flex-1 min-h-0"
             style={{
-              position: 'absolute',
-              left: 8,
-              top: 4,
               width: 257,
-              height: 102,
               padding: '2px 3px',
             }}
           >
@@ -191,15 +208,25 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
                 return (
                   <div
                     key={item.key}
-                    onClick={() => setSelectedKey(item.key)}
+                    onClick={() => {
+                      setSelectedKey(item.key);
+                      if (isTouchMode) {
+                        playItem(item);
+                      }
+                    }}
                     onDoubleClick={() => handleRowDoubleClick(item)}
-                    title="Doble click para reproducir"
+                    title={isTouchMode ? 'Tocar para reproducir' : 'Doble click para reproducir'}
                     className="flex items-center justify-between gap-2 px-[3px] cursor-pointer font-mono"
                     style={{
                       height: 13,
                       fontSize: 9,
                       lineHeight: '13px',
-                      backgroundColor: isSelected ? '#0000c6' : 'transparent',
+                      fontWeight: isCurrent ? 700 : 400,
+                      backgroundColor: isSelected
+                        ? '#0000c6'
+                        : isCurrent
+                          ? 'rgba(255, 255, 255, 0.12)'
+                          : 'transparent',
                       color: isCurrent
                         ? '#ffffff'
                         : item.isPlayed
@@ -210,6 +237,7 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
                     }}
                   >
                     <span className="truncate">
+                      {isCurrent ? '▶ ' : ''}
                       {num}. {title}
                     </span>
                     <span className="shrink-0 tabular-nums">
@@ -223,8 +251,8 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
 
           {/* Bottom Control Bar */}
           <div
-            className="absolute flex items-center justify-between"
-            style={{ left: 8, top: 110, width: 257, height: 28 }}
+            className="shrink-0 flex items-center justify-between"
+            style={{ width: 257, height: 28 }}
           >
             {/* Left 4 buttons: ADD, REM, SEL, MISC */}
             <div className="flex items-center gap-[3px]">
@@ -283,7 +311,20 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
               <div className="flex items-center justify-between w-full px-[1px]" style={{ height: 11 }}>
                 <div className="flex items-center gap-[4px] text-[7px] text-[#d5d9de]">
                   <button type="button" onClick={onPrevious} className="cursor-pointer hover:text-white bg-transparent border-0 p-0" title="Anterior">⏮</button>
-                  <button type="button" onClick={onPlay} className="cursor-pointer hover:text-white bg-transparent border-0 p-0" title="Play">▶</button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedItem && !selectedItem.isCurrent) {
+                        playItem(selectedItem);
+                      } else {
+                        onPlay();
+                      }
+                    }}
+                    className="cursor-pointer hover:text-white bg-transparent border-0 p-0"
+                    title="Play"
+                  >
+                    ▶
+                  </button>
                   <button type="button" onClick={onPause} className="cursor-pointer hover:text-white bg-transparent border-0 p-0" title="Pausa">⏸</button>
                   <button type="button" onClick={onStop} className="cursor-pointer hover:text-white bg-transparent border-0 p-0" title="Stop">⏹</button>
                   <button type="button" onClick={onNext} className="cursor-pointer hover:text-white bg-transparent border-0 p-0" title="Siguiente">⏭</button>
@@ -375,6 +416,18 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
               >
                 <span>🎙 Ir a Podcast ahora</span>
               </button>
+              {hasActiveEpisode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenPopup(null);
+                    onSkipPodcast();
+                  }}
+                  className="winamp-popup-item"
+                >
+                  <span>⏭ Saltar podcast actual</span>
+                </button>
+              )}
               <div className="border-t border-[#4c4c6e] my-[2px]" />
               <div className="max-h-24 overflow-y-auto winamp-scrollbar">
                 {stations.map((st) => (

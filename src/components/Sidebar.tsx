@@ -137,10 +137,26 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {station.name}
                     </span>
                   </div>
-                  <p className="text-xs text-[#B3B3B3] truncate">
-                    {station.frequency} · {station.shows.length} podcast
-                    {station.shows.length === 1 ? '' : 's'}
-                  </p>
+                  <div className="flex items-center gap-1.5 text-xs text-[#B3B3B3] truncate">
+                    <span className="truncate">
+                      {station.frequency} · {station.shows.length} podcast
+                      {station.shows.length === 1 ? '' : 's'}
+                    </span>
+                    <span className="shrink-0 flex items-center gap-1">
+                      {((station.musicProvider ?? 'spotify') === 'spotify' ||
+                        station.shows.some((s) => (s.provider ?? 'spotify') === 'spotify')) && (
+                        <span className="rounded bg-[#1DB954]/15 text-[#1ED760] text-[9px] font-bold px-1 py-0.5 leading-none">
+                          SP
+                        </span>
+                      )}
+                      {(station.musicProvider === 'youtube' ||
+                        station.shows.some((s) => s.provider === 'youtube')) && (
+                        <span className="rounded bg-red-500/20 text-red-300 text-[9px] font-bold px-1 py-0.5 leading-none">
+                          YT
+                        </span>
+                      )}
+                    </span>
+                  </div>
                 </div>
 
                 <div className="flex items-center gap-0.5 opacity-100 sm:opacity-0 group-hover:opacity-100 transition">

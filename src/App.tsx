@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Menu, PictureInPicture2, Radio } from 'lucide-react';
+import { Menu, PictureInPicture2, Radio, Settings } from 'lucide-react';
 import { copyStylesToPipWindow, FloatingMiniPlayer } from './components/FloatingMiniPlayer';
 import { LoginScreen } from './components/LoginScreen';
 import { NowPlayingBar } from './components/NowPlayingBar';
 import { Sidebar } from './components/Sidebar';
 import { StationEditorModal } from './components/StationEditorModal';
 import { StationView } from './components/StationView';
+import { UserSettingsModal } from './components/UserSettingsModal';
 import { useRadioEngine } from './hooks/useRadioEngine';
 import { getCurrentUser } from './spotify/api';
 import { getValidAccessToken, handleAuthCallback, logout } from './spotify/auth';
@@ -19,7 +20,16 @@ import {
   saveSelectedStationId,
   saveStations,
 } from './storage/stationsStore';
-import type { RadioStation, RundownDisplayMode } from './types/radio';
+import { loadUserSettings, saveUserSettings } from './storage/userSettingsStore';
+import type { RadioStation, RundownDisplayMode, UserSettings } from './types/radio';
+import { getMyYouTubeProfile } from './youtube/api';
+import {
+  getStoredYouTubeProfile,
+  getYouTubeApiKey,
+  hasYouTubeOAuthSession,
+  isYouTubeConfigured,
+} from './youtube/auth';
+import type { YouTubeUserProfile } from './youtube/types';
 
 const RUNDOWN_MODE_STORAGE_KEY = 'spotifyfm:rundown_mode';
 
@@ -34,10 +44,24 @@ function loadRundownMode(): RundownDisplayMode {
 }
 
 export function App() {
+  const [userSettings, setUserSettings] = useState<UserSettings>(() => loadUserSettings());
   const [authReady, setAuthReady] = useState(false);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<SpotifyUser | null>(null);
+
+  const [youtubeProfile, setYoutubeProfile] = useState<YouTubeUserProfile | null>(() =>
+    getStoredYouTubeProfile()
+  );
+  const [youtubeOAuthConnected, setYoutubeOAuthConnected] = useState<boolean>(() =>
+    hasYouTubeOAuthSession()
+  );
+  const [youtubeApiKeySet, setYoutubeApiKeySet] = useState<boolean>(() =>
+    Boolean(getYouTubeApiKey())
+  );
+  const [youtubeReady, setYoutubeReady] = useState<boolean>(() => isYouTubeConfigured());
+  const [forceLoginScreen, setForceLoginScreen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const [stations, setStations] = useState<RadioStation[]>(() => loadStations());
   const [selectedStationId, setSelectedStationId] = useState<string | null>(() => {
@@ -53,6 +77,7 @@ export function App() {
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const pipWindowRef = useRef<Window | null>(null);
   const [isPipOpen, setIsPipOpen] = useState(false);
+  const [isFullscreenMiniOpen, setIsFullscreenMiniOpen] = useState(false);
   const getPipWindow = useCallback(() => pipWindowRef.current, []);
 
   const selectedStation = stations.find((s) => s.id === selectedStationId) ?? null;
@@ -65,6 +90,31 @@ export function App() {
       // ignore storage errors
     }
   }, []);
+
+  const handleUpdateUserSettings = useCallback((next: UserSettings) => {
+    setUserSettings(next);
+    saveUserSettings(next);
+  }, []);
+
+  const refreshYouTubeAuthState = useCallback(() => {
+    setYoutubeOAuthConnected(hasYouTubeOAuthSession());
+    setYoutubeApiKeySet(Boolean(getYouTubeApiKey()));
+    setYoutubeReady(isYouTubeConfigured());
+    setYoutubeProfile(getStoredYouTubeProfile());
+  }, []);
+
+  useEffect(() => {
+    const onYtChange = () => {
+      refreshYouTubeAuthState();
+      if (hasYouTubeOAuthSession() && !getStoredYouTubeProfile()) {
+        void getMyYouTubeProfile()
+          .then((prof) => setYoutubeProfile(prof))
+          .catch(() => undefined);
+      }
+    };
+    window.addEventListener('spotifyfm:youtube-auth-change', onYtChange);
+    return () => window.removeEventListener('spotifyfm:youtube-auth-change', onYtChange);
+  }, [refreshYouTubeAuthState]);
 
   useEffect(() => {
     const onLogout = () => {
@@ -79,16 +129,19 @@ export function App() {
     let cancelled = false;
     void (async () => {
       try {
-        if (window.location.pathname === '/callback') {
+        const isCallback = window.location.pathname === '/callback';
+        if (isCallback) {
           await handleAuthCallback(window.location.search);
           window.history.replaceState({}, '', '/');
         }
-        const token = await getValidAccessToken();
-        if (token && !cancelled) {
-          const profile = await getCurrentUser();
-          if (!cancelled) {
-            setUser(profile);
-            setIsAuthenticated(true);
+        if (userSettings.providers.spotify || isCallback) {
+          const token = await getValidAccessToken();
+          if (token && !cancelled) {
+            const profile = await getCurrentUser();
+            if (!cancelled) {
+              setUser(profile);
+              setIsAuthenticated(true);
+            }
           }
         }
       } catch (err) {
@@ -106,9 +159,23 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [userSettings.providers.spotify]);
 
-  const engine = useRadioEngine(selectedStation, isAuthenticated, rundownMode);
+  const engine = useRadioEngine(
+    selectedStation,
+    {
+      spotifyEnabled: userSettings.providers.spotify,
+      spotifyAuthenticated: isAuthenticated,
+      youtubeEnabled: userSettings.providers.youtube,
+      youtubeReady,
+    },
+    rundownMode
+  );
+
+  const canSkipPodcast =
+    Boolean(engine.currentEpisode) &&
+    (engine.mode === 'PLAYING_PODCAST' ||
+      (engine.mode === 'PAUSED' && engine.lastActiveMode === 'PLAYING_PODCAST'));
 
   const handleSelectStation = (id: string) => {
     setSelectedStationId(id);
@@ -176,6 +243,11 @@ export function App() {
   const isPipSupported = typeof window !== 'undefined' && 'documentPictureInPicture' in window;
 
   const handleTogglePip = useCallback(async () => {
+    if (!isPipSupported) {
+      setIsFullscreenMiniOpen((v) => !v);
+      return;
+    }
+
     const existing = pipWindowRef.current;
     if (existing) {
       existing.close();
@@ -201,7 +273,7 @@ export function App() {
     } catch (err) {
       console.warn('No se pudo abrir la ventana flotante:', err);
     }
-  }, [selectedStation]);
+  }, [isPipSupported, selectedStation]);
 
   const handleLogout = () => {
     if (pipWindowRef.current) {
@@ -209,27 +281,44 @@ export function App() {
       pipWindowRef.current = null;
       setIsPipOpen(false);
     }
+    setIsFullscreenMiniOpen(false);
     logout();
     setIsAuthenticated(false);
     setUser(null);
   };
 
+  const canEnterApp =
+    !forceLoginScreen &&
+    ((userSettings.providers.spotify && isAuthenticated) ||
+      (userSettings.providers.youtube && youtubeReady));
+
   if (!authReady) {
     return (
       <div className="min-h-screen bg-black flex items-center justify-center text-[#B3B3B3] text-sm gap-3">
         <Radio className="w-6 h-6 text-[#1DB954] animate-pulse" />
-        Conectando con Spotify...
+        Iniciando SpotifyFM...
       </div>
     );
   }
 
-  if (!isAuthenticated) {
-    return <LoginScreen initialError={authError} />;
+  if (!canEnterApp) {
+    return (
+      <LoginScreen
+        initialError={authError}
+        settings={userSettings}
+        onChangeSettings={handleUpdateUserSettings}
+        spotifyAuthenticated={isAuthenticated}
+        youtubeReady={youtubeReady}
+        youtubeProfile={youtubeProfile}
+        onYouTubeChanged={refreshYouTubeAuthState}
+        onContinue={() => setForceLoginScreen(false)}
+      />
+    );
   }
 
   return (
     <div className="h-dvh bg-black text-white flex flex-col overflow-hidden">
-      {/* Barra superior (móvil + acceso rápido a Mini Flotante) */}
+      {/* Barra superior (móvil + acceso rápido a Configuración y Mini Flotante) */}
       <div className="shrink-0 flex items-center justify-between px-4 py-2 bg-[#121212] border-b border-white/10">
         <div className="flex items-center gap-2">
           <button
@@ -246,21 +335,35 @@ export function App() {
           </div>
         </div>
 
-        {isPipSupported && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setIsSettingsOpen(true)}
+            className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full bg-white/10 hover:bg-white/15 text-white transition cursor-pointer"
+            title="Configuración de plataformas (Spotify / YouTube)"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Configuración</span>
+          </button>
+
           <button
             type="button"
             onClick={() => void handleTogglePip()}
             className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full transition cursor-pointer ${
-              isPipOpen
+              isPipOpen || isFullscreenMiniOpen
                 ? 'bg-[#1DB954]/20 text-[#1ED760]'
                 : 'bg-white/10 hover:bg-white/15 text-white'
             }`}
-            title="Abrir mini reproductor Winamp flotante"
+            title={
+              isPipSupported
+                ? 'Abrir mini reproductor Winamp flotante'
+                : 'Abrir reproductor Winamp a pantalla completa'
+            }
           >
             <PictureInPicture2 className="w-3.5 h-3.5" />
-            <span>Mini Flotante</span>
+            <span>{isPipSupported ? 'Mini Flotante' : 'Reproductor'}</span>
           </button>
-        )}
+        </div>
       </div>
 
       {/* Cuerpo principal: Sidebar + Vista de Estación */}
@@ -304,6 +407,8 @@ export function App() {
               station={selectedStation}
               mode={engine.mode}
               isLoading={engine.isLoading}
+              spotifyReady={userSettings.providers.spotify && isAuthenticated}
+              youtubeReady={userSettings.providers.youtube && youtubeReady}
               currentMusicBlock={engine.currentMusicBlock}
               currentTrackIndex={engine.currentTrackIndex}
               currentEpisode={engine.currentEpisode}
@@ -315,8 +420,10 @@ export function App() {
               onTogglePlayPause={() => void engine.togglePlayPause()}
               onSwitchToMusic={() => void engine.switchToMusicNow()}
               onSwitchToPodcast={() => void engine.switchToPodcastNow()}
+              onSkipPodcast={() => void engine.skipCurrentPodcast()}
               onRefreshEpisodes={() => void engine.refreshEpisodes()}
               onPlayEpisode={(ep, startMs) => void engine.playSpecificEpisode(ep, startMs)}
+              onPlayTrack={(track, blockReason) => void engine.playSpecificTrack(track, blockReason)}
               onMarkEpisodeDone={(id) => void engine.markEpisodeCompletedAndNext(id)}
               onChangeRundownMode={changeRundownMode}
               onCreateStation={() => {
@@ -327,6 +434,7 @@ export function App() {
                 setEditingStation(station);
                 setIsEditorOpen(true);
               }}
+              onOpenSettings={() => setIsSettingsOpen(true)}
             />
           </div>
         </main>
@@ -335,6 +443,7 @@ export function App() {
       {/* Barra fija inferior estilo Spotify */}
       <NowPlayingBar
         mode={engine.mode}
+        activeProvider={engine.activeProvider}
         playback={engine.playback}
         displayProgressMs={engine.displayProgressMs}
         currentEpisode={engine.currentEpisode}
@@ -342,18 +451,23 @@ export function App() {
         devices={engine.devices}
         selectedDeviceId={engine.selectedDeviceId}
         user={user}
-        isPipOpen={isPipOpen}
-        isPipSupported={isPipSupported}
+        spotifyConnected={userSettings.providers.spotify && isAuthenticated}
+        youtubeProfile={youtubeProfile}
+        isPipOpen={isPipOpen || isFullscreenMiniOpen}
+        isPipSupported={true}
         webPlayerReady={engine.webPlayerReady}
         needsStreamingReauth={engine.needsStreamingReauth}
         onTogglePlayPause={() => void engine.togglePlayPause()}
         onSkip={() => void engine.skipCurrentTrack()}
+        canSkipPodcast={canSkipPodcast}
+        onSkipPodcast={() => void engine.skipCurrentPodcast()}
         onSwitchToMusic={() => void engine.switchToMusicNow()}
         onSwitchToPodcast={() => void engine.switchToPodcastNow()}
         onSelectDevice={(id) => void engine.selectDevice(id)}
         onRefreshDevices={() => void engine.refreshDevices()}
         onReconnectChrome={engine.reconnectForChromePlayback}
         onTogglePip={() => void handleTogglePip()}
+        onOpenSettings={() => setIsSettingsOpen(true)}
         onLogout={handleLogout}
       />
 
@@ -361,13 +475,34 @@ export function App() {
       <StationEditorModal
         isOpen={isEditorOpen}
         editingStation={editingStation}
+        userSettings={userSettings}
+        spotifyAuthenticated={isAuthenticated}
+        youtubeReady={youtubeReady}
+        youtubeOAuthConnected={youtubeOAuthConnected}
         onClose={() => setIsEditorOpen(false)}
         onSave={handleSaveStation}
       />
 
-      {/* Portal del Mini Reproductor Flotante Winamp (Document PiP) */}
+      {/* Modal Configuración de Usuario (Spotify / YouTube) */}
+      <UserSettingsModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        settings={userSettings}
+        onChangeSettings={handleUpdateUserSettings}
+        spotifyUser={user}
+        spotifyAuthenticated={isAuthenticated}
+        onSpotifyLogout={handleLogout}
+        youtubeProfile={youtubeProfile}
+        youtubeOAuthConnected={youtubeOAuthConnected}
+        youtubeApiKeySet={youtubeApiKeySet}
+        onYouTubeChanged={refreshYouTubeAuthState}
+      />
+
+      {/* Portal del Mini Reproductor Flotante Winamp (Document PiP) o Pantalla Completa móvil */}
       <FloatingMiniPlayer
         isPipOpen={isPipOpen}
+        isFullscreenOpen={isFullscreenMiniOpen}
+        onCloseFullscreen={() => setIsFullscreenMiniOpen(false)}
         getPipWindow={getPipWindow}
         station={selectedStation}
         stations={stations}
@@ -405,9 +540,11 @@ export function App() {
         onExportStations={handleExportStations}
         onImportStations={(file) => void handleImportStations(file)}
         onPlayEpisode={(ep, startMs) => void engine.playSpecificEpisode(ep, startMs)}
+        onPlayTrack={(track, blockReason) => void engine.playSpecificTrack(track, blockReason)}
         onMarkEpisodeDone={(id) => void engine.markEpisodeCompletedAndNext(id)}
         onSwitchToMusic={() => void engine.switchToMusicNow()}
         onSwitchToPodcast={() => void engine.switchToPodcastNow()}
+        onSkipPodcast={() => void engine.skipCurrentPodcast()}
         onRefreshEpisodes={() => void engine.refreshEpisodes()}
         onLogout={handleLogout}
       />

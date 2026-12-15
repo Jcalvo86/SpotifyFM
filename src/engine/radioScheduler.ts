@@ -2,6 +2,7 @@ import type { SpotifyEpisode, SpotifyTrack } from '../spotify/types';
 import type {
   ActiveEpisodeState,
   EpisodeCandidate,
+  MediaProvider,
   RadioMode,
   RadioStation,
   RundownDisplayMode,
@@ -22,6 +23,36 @@ function shuffleArray<T>(items: T[]): T[] {
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
   return copy;
+}
+
+export function findTrackIndexInBlock(
+  block: SpotifyTrack[],
+  item: SpotifyTrack | SpotifyEpisode | null | undefined
+): number {
+  if (!item || item.type !== 'track') return -1;
+
+  const byUri = block.findIndex((t) => t.uri === item.uri);
+  if (byUri >= 0) return byUri;
+
+  if (item.id) {
+    const byId = block.findIndex((t) => t.id === item.id);
+    if (byId >= 0) return byId;
+  }
+
+  const targetName = item.name?.trim().toLowerCase();
+  const targetArtist = item.artists?.[0]?.name?.trim().toLowerCase();
+  if (targetName) {
+    const byNameAndArtist = block.findIndex((t) => {
+      const nameMatch = t.name?.trim().toLowerCase() === targetName;
+      if (!nameMatch) return false;
+      if (!targetArtist) return true;
+      const blockArtist = t.artists?.[0]?.name?.trim().toLowerCase();
+      return blockArtist === targetArtist;
+    });
+    if (byNameAndArtist >= 0) return byNameAndArtist;
+  }
+
+  return -1;
 }
 
 export function pickMusicBlock(
@@ -66,6 +97,7 @@ export interface ShowWithEpisodes {
   showId: string;
   showName: string;
   showImage?: string;
+  provider?: MediaProvider;
   episodes: SpotifyEpisode[];
 }
 
@@ -73,6 +105,28 @@ export function isEpisodeNearEnd(positionMs: number, durationMs: number): boolea
   if (durationMs <= 0) return false;
   const nearEndThresholdMs = Math.max(5_000, Math.min(90_000, Math.floor(durationMs * 0.1)));
   return positionMs >= durationMs - nearEndThresholdMs;
+}
+
+/**
+ * Marca un episodio como completado y limpia activeEpisode si coincide,
+ * para saltar todos sus segmentos restantes y pasar al siguiente episodio.
+ */
+export function skipEpisodeInProgress(
+  progress: StationProgress,
+  episodeId: string
+): StationProgress {
+  const completedEpisodeIds = progress.completedEpisodeIds.includes(episodeId)
+    ? progress.completedEpisodeIds
+    : [...progress.completedEpisodeIds, episodeId];
+
+  const activeEpisode =
+    progress.activeEpisode?.episodeId === episodeId ? null : progress.activeEpisode;
+
+  return {
+    ...progress,
+    activeEpisode,
+    completedEpisodeIds,
+  };
 }
 
 export function buildEpisodeQueue(
@@ -106,6 +160,7 @@ export function buildEpisodeQueue(
         releaseDate: ep.release_date,
         description: ep.description || ep.html_description || '',
         isInProgress: isActive || initialPositionMs > 10_000,
+        provider: ep.provider ?? show.provider ?? 'spotify',
       });
     }
   }
@@ -134,6 +189,9 @@ export function pickNextEpisode(
     !isEpisodeNearEnd(progress.activeEpisode.positionMs, progress.activeEpisode.durationMs)
   ) {
     const active = progress.activeEpisode;
+    const matched = showsWithEpisodes
+      .flatMap((s) => s.episodes)
+      .find((ep) => ep.id === active.episodeId);
     return {
       episodeId: active.episodeId,
       showId: active.showId,
@@ -144,8 +202,10 @@ export function pickNextEpisode(
       durationMs: active.durationMs,
       initialPositionMs: active.positionMs,
       releaseDate: active.releaseDate,
-      description: '',
+      description: matched?.description || matched?.html_description || '',
       isInProgress: true,
+      chapters: active.chapters,
+      provider: active.provider ?? matched?.provider ?? 'spotify',
     };
   }
 
@@ -154,6 +214,7 @@ export function pickNextEpisode(
 }
 
 export function candidateToActiveEpisode(candidate: EpisodeCandidate) {
+  const parsed = parseEpisodeChapters(candidate.description, candidate.durationMs);
   return {
     episodeId: candidate.episodeId,
     showId: candidate.showId,
@@ -164,13 +225,16 @@ export function candidateToActiveEpisode(candidate: EpisodeCandidate) {
     durationMs: candidate.durationMs,
     positionMs: candidate.initialPositionMs,
     releaseDate: candidate.releaseDate,
-    chapters: parseEpisodeChapters(candidate.description, candidate.durationMs),
+    chapters: parsed.length > 0 ? parsed : (candidate.chapters ?? []),
+    provider: candidate.provider ?? 'spotify',
   };
 }
 
 export interface BuildRadioRundownParams {
   station: RadioStation;
   mode: RadioMode;
+  lastActiveMode?: 'PLAYING_MUSIC' | 'PLAYING_PODCAST';
+  currentPlaybackItem?: SpotifyTrack | SpotifyEpisode | null;
   playlistTracks: SpotifyTrack[];
   currentMusicBlock: SpotifyTrack[];
   currentTrackIndex: number;
@@ -185,6 +249,8 @@ export interface BuildRadioRundownParams {
 export function buildRadioRundown({
   station,
   mode,
+  lastActiveMode,
+  currentPlaybackItem,
   playlistTracks,
   currentMusicBlock,
   currentTrackIndex,
@@ -195,6 +261,7 @@ export function buildRadioRundown({
   playedHistory = [],
   maxItems = 24,
 }: BuildRadioRundownParams): RundownItem[] {
+  const effectiveMode = mode === 'PAUSED' && lastActiveMode ? lastActiveMode : mode;
   const items: RundownItem[] = [];
   if (rundownMode === 'keep_played' && playedHistory.length > 0) {
     for (const prevItem of playedHistory.slice(-10)) {
@@ -244,17 +311,18 @@ export function buildRadioRundown({
   };
 
   // 1. Si estamos en tanda musical actual, mostrar primero las canciones restantes de esa tanda
-  if (mode === 'PLAYING_MUSIC') {
+  if (effectiveMode === 'PLAYING_MUSIC') {
     if (currentMusicBlock.length > 0) {
-      const startIdx = rundownMode === 'keep_played' ? 0 : currentTrackIndex;
+      const safeTrackIdx = Math.min(Math.max(0, currentTrackIndex), currentMusicBlock.length - 1);
+      const startIdx = rundownMode === 'keep_played' ? 0 : safeTrackIdx;
       for (let i = startIdx; i < currentMusicBlock.length && items.length < maxItems; i++) {
         const track = currentMusicBlock[i];
         items.push({
           kind: 'music',
           key: `cur-m-${track.id}-${i}`,
           blockReason: 'intro',
-          isCurrent: i === currentTrackIndex,
-          isPlayed: rundownMode === 'keep_played' && i < currentTrackIndex,
+          isCurrent: i === safeTrackIdx,
+          isPlayed: rundownMode === 'keep_played' && i < safeTrackIdx,
           track,
           label: track.name,
           subtitle: (track.artists ?? []).map((a) => a.name).join(', '),
@@ -267,42 +335,53 @@ export function buildRadioRundown({
       const remainingCount = Math.max(1, station.songsBetweenPodcasts - currentTrackIndex);
       for (let i = 0; i < remainingCount && items.length < maxItems; i++) {
         musicSeq += 1;
+        const activeTrack =
+          i === 0 && currentPlaybackItem?.type === 'track' ? currentPlaybackItem : null;
         items.push({
           kind: 'music',
           key: `cur-ctx-${i}`,
           blockReason: 'intro',
           isCurrent: i === 0,
-          track: null,
-          label: `Canción de ${station.playlistName}`,
-          subtitle: station.playlistName,
-          image: station.playlistImage,
+          track: activeTrack,
+          label: activeTrack?.name ?? `Canción de ${station.playlistName}`,
+          subtitle: activeTrack
+            ? (activeTrack.artists ?? []).map((a) => a.name).join(', ')
+            : station.playlistName,
+          image: activeTrack?.album?.images?.[0]?.url ?? station.playlistImage,
+          durationMs: activeTrack?.duration_ms,
         });
       }
     }
-  } else if (mode !== 'PLAYING_PODCAST') {
+  } else if (effectiveMode !== 'PLAYING_PODCAST') {
     // IDLE / PAUSED antes de arrancar: la estación empieza con tanda musical
     pushMusicSlots(station.songsBetweenPodcasts, 'intro');
   }
 
-  // 2. Armar lista ordenada de episodios (primero el activo si no está en upcomingEpisodes)
+  // 2. Armar lista ordenada de episodios (siempre colocando el activo al frente)
   const episodesQueue: EpisodeCandidate[] = [...upcomingEpisodes];
-  if (
-    currentEpisode &&
-    !episodesQueue.some((e) => e.episodeId === currentEpisode.episodeId)
-  ) {
-    episodesQueue.unshift({
-      episodeId: currentEpisode.episodeId,
-      showId: currentEpisode.showId,
-      showName: currentEpisode.showName,
-      title: currentEpisode.title,
-      uri: currentEpisode.uri,
-      image: currentEpisode.image,
-      durationMs: currentEpisode.durationMs,
-      initialPositionMs: currentEpisode.positionMs,
-      releaseDate: currentEpisode.releaseDate,
-      description: '',
-      isInProgress: true,
-    });
+  if (currentEpisode) {
+    const existingEpIdx = episodesQueue.findIndex(
+      (e) => e.episodeId === currentEpisode.episodeId
+    );
+    if (existingEpIdx > 0) {
+      const [activeCandidate] = episodesQueue.splice(existingEpIdx, 1);
+      episodesQueue.unshift(activeCandidate);
+    } else if (existingEpIdx === -1) {
+      episodesQueue.unshift({
+        episodeId: currentEpisode.episodeId,
+        showId: currentEpisode.showId,
+        showName: currentEpisode.showName,
+        title: currentEpisode.title,
+        uri: currentEpisode.uri,
+        image: currentEpisode.image,
+        durationMs: currentEpisode.durationMs,
+        initialPositionMs: currentEpisode.positionMs,
+        releaseDate: currentEpisode.releaseDate,
+        description: '',
+        isInProgress: true,
+        chapters: currentEpisode.chapters,
+      });
+    }
   }
 
   const episodesToShow = episodesQueue.slice(0, 3);
@@ -310,18 +389,36 @@ export function buildRadioRundown({
   for (let epIdx = 0; epIdx < episodesToShow.length && items.length < maxItems; epIdx++) {
     const ep = episodesToShow[epIdx];
     const isActiveEp = currentEpisode?.episodeId === ep.episodeId;
+    const parsedFromDesc = parseEpisodeChapters(ep.description, ep.durationMs);
     const chapters = isActiveEp
-      ? currentEpisode!.chapters
-      : parseEpisodeChapters(ep.description, ep.durationMs);
+      ? currentEpisode!.chapters.length > 0
+        ? currentEpisode!.chapters
+        : parsedFromDesc
+      : parsedFromDesc.length > 0
+        ? parsedFromDesc
+        : (ep.chapters ?? []);
     const startMs = isActiveEp ? currentEpisode!.positionMs : ep.initialPositionMs;
 
-    const segments = buildEpisodeSegments(
+    const rawSegments = buildEpisodeSegments(
       ep.durationMs,
       startMs,
       chapters,
       station.podcastBlockMinutes,
       station.preferChapters
     );
+    const segments =
+      isActiveEp && effectiveMode === 'PLAYING_PODCAST' && rawSegments.length === 0
+        ? [
+            {
+              index: 1,
+              total: 1,
+              title: chapters[chapters.length - 1]?.title ?? 'Final',
+              startMs: Math.min(startMs, ep.durationMs),
+              endMs: ep.durationMs,
+              cutReason: 'episode_end' as const,
+            },
+          ]
+        : rawSegments;
 
     if (epIdx > 0) {
       pushMusicSlots(station.songsBetweenPodcasts, 'between_podcasts');
@@ -337,7 +434,7 @@ export function buildRadioRundown({
       items.push({
         kind: 'podcast_segment',
         key: `pod-${ep.episodeId}-${seg.index}`,
-        isCurrent: mode === 'PLAYING_PODCAST' && isActiveEp && segIdx === 0,
+        isCurrent: effectiveMode === 'PLAYING_PODCAST' && isActiveEp && segIdx === 0,
         episode: ep,
         segment: seg,
       });

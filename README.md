@@ -19,8 +19,10 @@ Incluye reproducción integrada directa en Chrome (vía **Spotify Web Playback S
 
 ## Requisitos
 
-- Cuenta de **Spotify Premium** (requerida por la API de Spotify Connect y el Web Playback SDK).
-- Un **Client ID** gratuito de [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+Elegí desde la pantalla inicial o **Configuración (⚙️)** si querés usar **Spotify**, **YouTube** o **ambos**:
+
+- **Spotify**: cuenta de **Spotify Premium** y un **Client ID** gratuito de [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+- **YouTube (Solo Audio)**: una **API Key** de YouTube Data API v3 y/o un **Google OAuth Client ID** desde [Google Cloud Console](https://console.cloud.google.com/apis/library/youtube.googleapis.com) (opcional para traer "Mis playlists" y "Mis suscripciones").
 
 ---
 

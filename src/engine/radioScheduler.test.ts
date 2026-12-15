@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { SpotifyEpisode, SpotifyTrack } from '../spotify/types';
 import type { RadioStation, StationProgress } from '../types/radio';
 import {
+  buildEpisodeQueue,
   buildRadioRundown,
+  candidateToActiveEpisode,
+  findTrackIndexInBlock,
   pickMusicBlock,
   pickNextEpisode,
+  skipEpisodeInProgress,
   type ShowWithEpisodes,
 } from './radioScheduler';
 
@@ -266,5 +270,303 @@ describe('buildRadioRundown', () => {
       [false, true],
       [false, false],
     ]);
+  });
+
+  it('mantiene isCurrent cuando está en PAUSED usando lastActiveMode', () => {
+    const station: RadioStation = {
+      id: 'st-3',
+      name: 'Pause FM',
+      frequency: '99.9 FM',
+      playlistId: 'pl-1',
+      playlistName: 'Mix',
+      shows: [],
+      songsBetweenSegments: 1,
+      songsBetweenPodcasts: 2,
+      podcastBlockMinutes: 10,
+      preferChapters: true,
+      shufflePlaylist: false,
+      createdAt: 1,
+    };
+
+    const block = [makeTrack('t1'), makeTrack('t2')];
+    const pausedMusic = buildRadioRundown({
+      station,
+      mode: 'PAUSED',
+      lastActiveMode: 'PLAYING_MUSIC',
+      playlistTracks: block,
+      currentMusicBlock: block,
+      currentTrackIndex: 1,
+      currentEpisode: null,
+      upcomingEpisodes: [],
+      recentTrackUris: [],
+    });
+
+    expect(pausedMusic.some((r) => r.kind === 'music' && r.isCurrent && r.track?.id === 't2')).toBe(true);
+
+    const pausedPodcast = buildRadioRundown({
+      station,
+      mode: 'PAUSED',
+      lastActiveMode: 'PLAYING_PODCAST',
+      playlistTracks: block,
+      currentMusicBlock: [],
+      currentTrackIndex: 0,
+      currentEpisode: {
+        episodeId: 'ep-active',
+        showId: 's1',
+        showName: 'Show 1',
+        title: 'Episodio activo',
+        uri: 'spotify:episode:ep-active',
+        durationMs: 1_200_000,
+        positionMs: 120_000,
+        releaseDate: '2026-12-10',
+        chapters: [
+          { title: 'Intro', startMs: 0, endMs: 600_000 },
+          { title: 'Cierre', startMs: 600_000, endMs: 1_200_000 },
+        ],
+      },
+      upcomingEpisodes: [],
+      recentTrackUris: [],
+    });
+
+    expect(
+      pausedPodcast.some((r) => r.kind === 'podcast_segment' && r.isCurrent && r.episode.episodeId === 'ep-active')
+    ).toBe(true);
+  });
+
+  it('mantiene el episodio activo visible y marcado incluso en los últimos 5s o fuera del top 3', () => {
+    const station: RadioStation = {
+      id: 'st-4',
+      name: 'Pod FM',
+      frequency: '104.5 FM',
+      playlistId: 'pl-1',
+      playlistName: 'Mix',
+      shows: [],
+      songsBetweenSegments: 1,
+      songsBetweenPodcasts: 2,
+      podcastBlockMinutes: 10,
+      preferChapters: true,
+      shufflePlaylist: false,
+      createdAt: 1,
+    };
+
+    const makeUpcoming = (id: string) => ({
+      episodeId: id,
+      showId: 's1',
+      showName: 'Show',
+      title: `Ep ${id}`,
+      uri: `spotify:episode:${id}`,
+      durationMs: 600_000,
+      initialPositionMs: 0,
+      releaseDate: '2026-12-10',
+      description: '',
+      isInProgress: false,
+    });
+
+    const rundown = buildRadioRundown({
+      station,
+      mode: 'PLAYING_PODCAST',
+      playlistTracks: [],
+      currentMusicBlock: [],
+      currentTrackIndex: 0,
+      currentEpisode: {
+        episodeId: 'ep-4',
+        showId: 's1',
+        showName: 'Show',
+        title: 'Ep ep-4',
+        uri: 'spotify:episode:ep-4',
+        durationMs: 600_000,
+        positionMs: 597_000,
+        releaseDate: '2026-12-01',
+        chapters: [{ title: 'Final', startMs: 0, endMs: 600_000 }],
+      },
+      upcomingEpisodes: [
+        makeUpcoming('ep-1'),
+        makeUpcoming('ep-2'),
+        makeUpcoming('ep-3'),
+        makeUpcoming('ep-4'),
+      ],
+      recentTrackUris: [],
+    });
+
+    expect(
+      rundown.some((r) => r.kind === 'podcast_segment' && r.isCurrent && r.episode.episodeId === 'ep-4')
+    ).toBe(true);
+  });
+});
+
+describe('pickNextEpisode y findTrackIndexInBlock', () => {
+  it('preserva description y chapters al retomar un episodio activo', () => {
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Tech Podcast',
+        episodes: [makeEpisode('ep-1', '2026-12-10')],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: {
+        episodeId: 'ep-1',
+        showId: 's1',
+        showName: 'Tech Podcast',
+        title: 'Episode ep-1',
+        uri: 'spotify:episode:ep-1',
+        durationMs: 1_800_000,
+        positionMs: 300_000,
+        releaseDate: '2026-12-10',
+        chapters: [{ title: 'Intro', startMs: 0, endMs: 600_000 }],
+      },
+      completedEpisodeIds: [],
+      recentTrackUris: [],
+    };
+
+    const next = pickNextEpisode(shows, progress);
+    expect(next).not.toBeNull();
+    expect(next?.description).toContain('00:00 Intro');
+    const active = candidateToActiveEpisode(next!);
+    expect(active.chapters.length).toBe(2);
+  });
+
+  it('encuentra la canción en el bloque por uri, id o nombre+artista (track relink)', () => {
+    const block = [makeTrack('t1'), makeTrack('t2')];
+    expect(findTrackIndexInBlock(block, makeTrack('t2'))).toBe(1);
+
+    const relinked: SpotifyTrack = {
+      ...makeTrack('relinked-id'),
+      uri: 'spotify:track:relinked-uri',
+      name: 'Track t2',
+      artists: [{ id: 'a1', name: 'Artist' }],
+    };
+    expect(findTrackIndexInBlock(block, relinked)).toBe(1);
+    expect(findTrackIndexInBlock(block, null)).toBe(-1);
+  });
+});
+
+describe('skipEpisodeInProgress', () => {
+  it('limpia activeEpisode y agrega episodeId a completedEpisodeIds sin duplicados', () => {
+    const progress: StationProgress = {
+      activeEpisode: {
+        episodeId: 'ep-1',
+        showId: 's1',
+        showName: 'Tech Podcast',
+        title: 'Episode ep-1',
+        uri: 'spotify:episode:ep-1',
+        durationMs: 1_800_000,
+        positionMs: 300_000,
+        releaseDate: '2026-12-10',
+        chapters: [],
+      },
+      completedEpisodeIds: ['ep-0'],
+      recentTrackUris: ['spotify:track:t1'],
+    };
+
+    const next = skipEpisodeInProgress(progress, 'ep-1');
+    expect(next.activeEpisode).toBeNull();
+    expect(next.completedEpisodeIds).toEqual(['ep-0', 'ep-1']);
+    expect(next.recentTrackUris).toEqual(['spotify:track:t1']);
+
+    const repeated = skipEpisodeInProgress(next, 'ep-1');
+    expect(repeated.completedEpisodeIds).toEqual(['ep-0', 'ep-1']);
+  });
+
+  it('salta todos los segmentos restantes del episodio y selecciona el próximo episodio nuevo', () => {
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Tech Podcast',
+        episodes: [
+          makeEpisode('ep-skip', '2026-12-12'),
+          makeEpisode('ep-next', '2026-12-11'),
+        ],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: {
+        episodeId: 'ep-skip',
+        showId: 's1',
+        showName: 'Tech Podcast',
+        title: 'Episode ep-skip',
+        uri: 'spotify:episode:ep-skip',
+        durationMs: 1_800_000,
+        positionMs: 120_000,
+        releaseDate: '2026-12-12',
+        chapters: [
+          { title: 'Intro', startMs: 0, endMs: 600_000 },
+          { title: 'Tema', startMs: 600_000, endMs: 1_800_000 },
+        ],
+      },
+      completedEpisodeIds: [],
+      recentTrackUris: [],
+    };
+
+    const nextProgress = skipEpisodeInProgress(progress, 'ep-skip');
+    const nextEp = pickNextEpisode(shows, nextProgress);
+    expect(nextEp?.episodeId).toBe('ep-next');
+  });
+
+  it('arma el rundown en PLAYING_MUSIC con la tanda musical seguida del nuevo episodio sin segmentos del saltado', () => {
+    const station: RadioStation = {
+      id: 'st-skip',
+      name: 'Skip FM',
+      frequency: '100.5 FM',
+      playlistId: 'pl-1',
+      playlistName: 'Mix',
+      shows: [{ id: 's1', name: 'Tech Podcast' }],
+      songsBetweenSegments: 1,
+      songsBetweenPodcasts: 2,
+      podcastBlockMinutes: 10,
+      preferChapters: true,
+      shufflePlaylist: false,
+      createdAt: 1,
+    };
+
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Tech Podcast',
+        episodes: [
+          makeEpisode('ep-skip', '2026-12-12'),
+          makeEpisode('ep-next', '2026-12-11'),
+        ],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: {
+        episodeId: 'ep-skip',
+        showId: 's1',
+        showName: 'Tech Podcast',
+        title: 'Episode ep-skip',
+        uri: 'spotify:episode:ep-skip',
+        durationMs: 1_800_000,
+        positionMs: 120_000,
+        releaseDate: '2026-12-12',
+        chapters: [
+          { title: 'Intro', startMs: 0, endMs: 600_000 },
+          { title: 'Tema', startMs: 600_000, endMs: 1_800_000 },
+        ],
+      },
+      completedEpisodeIds: [],
+      recentTrackUris: [],
+    };
+
+    const nextProgress = skipEpisodeInProgress(progress, 'ep-skip');
+    const upcomingEpisodes = buildEpisodeQueue(shows, nextProgress);
+    const musicBlock = [makeTrack('t1'), makeTrack('t2')];
+
+    const rundown = buildRadioRundown({
+      station,
+      mode: 'PLAYING_MUSIC',
+      playlistTracks: musicBlock,
+      currentMusicBlock: musicBlock,
+      currentTrackIndex: 0,
+      currentEpisode: null,
+      upcomingEpisodes,
+      recentTrackUris: [],
+    });
+
+    expect(rundown.slice(0, 2).map((r) => r.kind)).toEqual(['music', 'music']);
+    const podcastItems = rundown.filter((r) => r.kind === 'podcast_segment');
+    expect(podcastItems.length).toBeGreaterThan(0);
+    expect(podcastItems.every((r) => r.episode.episodeId === 'ep-next')).toBe(true);
+    expect(podcastItems.some((r) => r.episode.episodeId === 'ep-skip')).toBe(false);
   });
 });
