@@ -89,6 +89,18 @@ function loadYouTubeIframeApi(): Promise<void> {
   return ytApiLoadPromise;
 }
 
+function findScrollParent(el: HTMLElement): HTMLElement | null {
+  let parent = el.parentElement;
+  while (parent) {
+    const style = window.getComputedStyle(parent);
+    if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+      return parent;
+    }
+    parent = parent.parentElement;
+  }
+  return null;
+}
+
 export function useYouTubeAudioPlayer(
   enabled: boolean,
   onVideoEnded: () => void,
@@ -98,6 +110,9 @@ export function useYouTubeAudioPlayer(
   const [isReady, setIsReady] = useState(false);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoSlotRef = useRef<HTMLElement | null>(null);
+  const slotCleanupRef = useRef<(() => void) | null>(null);
+  const rafIdRef = useRef<number | null>(null);
   const readyWaitersRef = useRef<Array<() => void>>([]);
   const onVideoEndedRef = useRef(onVideoEnded);
   const onPlayerErrorRef = useRef(onPlayerError);
@@ -108,6 +123,108 @@ export function useYouTubeAudioPlayer(
   onVideoEndedRef.current = onVideoEnded;
   onPlayerErrorRef.current = onPlayerError;
   onVideoPlayingRef.current = onVideoPlaying;
+
+  const applyHostStyles = useCallback(() => {
+    const host = containerRef.current;
+    if (!host) return;
+
+    const slot = videoSlotRef.current;
+    if (!slot || !slot.isConnected) {
+      host.setAttribute('aria-hidden', 'true');
+      host.style.position = 'fixed';
+      host.style.left = '-9999px';
+      host.style.top = '0';
+      host.style.bottom = '';
+      host.style.width = '200px';
+      host.style.height = '200px';
+      host.style.opacity = '0';
+      host.style.pointerEvents = 'none';
+      host.style.zIndex = '-1';
+      host.style.borderRadius = '0';
+      host.style.overflow = 'hidden';
+      host.style.clipPath = 'none';
+      return;
+    }
+
+    const rect = slot.getBoundingClientRect();
+    const scrollParent = findScrollParent(slot);
+    const clipRect = scrollParent?.getBoundingClientRect() ?? null;
+
+    const isHidden =
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      (clipRect !== null && (rect.bottom <= clipRect.top || rect.top >= clipRect.bottom));
+
+    if (isHidden) {
+      host.setAttribute('aria-hidden', 'true');
+      host.style.opacity = '0';
+      host.style.pointerEvents = 'none';
+      host.style.clipPath = 'inset(100%)';
+      return;
+    }
+
+    const topClip = clipRect ? Math.max(0, clipRect.top - rect.top) : 0;
+    const rightClip = clipRect ? Math.max(0, rect.right - clipRect.right) : 0;
+    const bottomClip = clipRect ? Math.max(0, rect.bottom - clipRect.bottom) : 0;
+    const leftClip = clipRect ? Math.max(0, clipRect.left - rect.left) : 0;
+
+    host.removeAttribute('aria-hidden');
+    host.style.position = 'fixed';
+    host.style.left = `${rect.left}px`;
+    host.style.top = `${rect.top}px`;
+    host.style.bottom = '';
+    host.style.width = `${rect.width}px`;
+    host.style.height = `${rect.height}px`;
+    host.style.opacity = '1';
+    host.style.pointerEvents = 'auto';
+    host.style.zIndex = slot.dataset.ytZindex || '20';
+    host.style.borderRadius = '12px';
+    host.style.overflow = 'hidden';
+    host.style.clipPath = `inset(${topClip}px ${rightClip}px ${bottomClip}px ${leftClip}px round 12px)`;
+  }, []);
+
+  const setVideoSlot = useCallback(
+    (el: HTMLElement | null) => {
+      if (slotCleanupRef.current) {
+        slotCleanupRef.current();
+        slotCleanupRef.current = null;
+      }
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+
+      videoSlotRef.current = el;
+      applyHostStyles();
+
+      if (!el) return;
+
+      const scheduleSync = () => {
+        if (rafIdRef.current !== null) return;
+        rafIdRef.current = window.requestAnimationFrame(() => {
+          rafIdRef.current = null;
+          applyHostStyles();
+        });
+      };
+
+      const observer = new ResizeObserver(scheduleSync);
+      observer.observe(el);
+      const scrollParent = findScrollParent(el);
+      if (scrollParent) {
+        observer.observe(scrollParent);
+      }
+
+      window.addEventListener('resize', scheduleSync, { passive: true });
+      window.addEventListener('scroll', scheduleSync, { capture: true, passive: true });
+
+      slotCleanupRef.current = () => {
+        observer.disconnect();
+        window.removeEventListener('resize', scheduleSync);
+        window.removeEventListener('scroll', scheduleSync, { capture: true });
+      };
+    },
+    [applyHostStyles]
+  );
 
   const ensurePlayer = useCallback(async (): Promise<YTPlayerInstance> => {
     if (playerRef.current && isReady) {
@@ -126,19 +243,13 @@ export function useYouTubeAudioPlayer(
 
     if (!containerRef.current) {
       const host = document.createElement('div');
-      host.setAttribute('aria-hidden', 'true');
-      host.style.position = 'fixed';
-      host.style.left = '-9999px';
-      host.style.bottom = '0';
-      host.style.width = '200px';
-      host.style.height = '200px';
-      host.style.opacity = '0';
-      host.style.pointerEvents = 'none';
-      host.style.zIndex = '-1';
       const inner = document.createElement('div');
+      inner.style.width = '100%';
+      inner.style.height = '100%';
       host.appendChild(inner);
       document.body.appendChild(host);
       containerRef.current = host;
+      applyHostStyles();
     }
 
     const targetEl = containerRef.current.firstElementChild as HTMLElement;
@@ -150,13 +261,13 @@ export function useYouTubeAudioPlayer(
       }
 
       const instance = new window.YT.Player(targetEl, {
-        width: 200,
-        height: 200,
+        width: '100%',
+        height: '100%',
         playerVars: {
           autoplay: 1,
-          controls: 0,
-          disablekb: 1,
-          fs: 0,
+          controls: 1,
+          disablekb: 0,
+          fs: 1,
           modestbranding: 1,
           playsinline: 1,
           rel: 0,
@@ -166,6 +277,7 @@ export function useYouTubeAudioPlayer(
           onReady: () => {
             instance.setVolume(volumeRef.current);
             setIsReady(true);
+            applyHostStyles();
             const waiters = readyWaitersRef.current.splice(0);
             waiters.forEach((w) => w());
             resolve(instance);
@@ -190,10 +302,18 @@ export function useYouTubeAudioPlayer(
 
       playerRef.current = instance;
     });
-  }, [isReady]);
+  }, [applyHostStyles, isReady]);
 
   useEffect(() => {
     if (!enabled) {
+      if (slotCleanupRef.current) {
+        slotCleanupRef.current();
+        slotCleanupRef.current = null;
+      }
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -212,6 +332,14 @@ export function useYouTubeAudioPlayer(
 
   useEffect(() => {
     return () => {
+      if (slotCleanupRef.current) {
+        slotCleanupRef.current();
+        slotCleanupRef.current = null;
+      }
+      if (rafIdRef.current !== null) {
+        window.cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -307,5 +435,6 @@ export function useYouTubeAudioPlayer(
     seekTo,
     setVolume,
     getSnapshot,
+    setVideoSlot,
   };
 }

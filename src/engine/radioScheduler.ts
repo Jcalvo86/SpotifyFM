@@ -129,9 +129,25 @@ export function skipEpisodeInProgress(
   };
 }
 
+export function restoreEpisodeInProgress(
+  progress: StationProgress,
+  episodeId: string,
+  restoreActiveEpisode?: ActiveEpisodeState | null
+): StationProgress {
+  return {
+    ...progress,
+    activeEpisode:
+      restoreActiveEpisode !== undefined && restoreActiveEpisode !== null
+        ? restoreActiveEpisode
+        : progress.activeEpisode,
+    completedEpisodeIds: progress.completedEpisodeIds.filter((id) => id !== episodeId),
+  };
+}
+
 export function buildEpisodeQueue(
   showsWithEpisodes: ShowWithEpisodes[],
-  progress: StationProgress
+  progress: StationProgress,
+  options?: { shufflePodcasts?: boolean }
 ): EpisodeCandidate[] {
   const completedSet = new Set(progress.completedEpisodeIds);
   const candidates: EpisodeCandidate[] = [];
@@ -165,6 +181,18 @@ export function buildEpisodeQueue(
     }
   }
 
+  if (options?.shufflePodcasts) {
+    const activeId = progress.activeEpisode?.episodeId;
+    const activeCandidate = activeId
+      ? candidates.find((c) => c.episodeId === activeId)
+      : undefined;
+    const rest = activeCandidate
+      ? candidates.filter((c) => c.episodeId !== activeCandidate.episodeId)
+      : candidates;
+    const shuffled = shuffleArray(rest);
+    return activeCandidate ? [activeCandidate, ...shuffled] : shuffled;
+  }
+
   candidates.sort((a, b) => {
     // 1. El episodio activo guardado tiene prioridad máxima para terminarlo antes de cambiar de podcast
     const aIsActive = progress.activeEpisode?.episodeId === a.episodeId ? 1 : 0;
@@ -178,9 +206,53 @@ export function buildEpisodeQueue(
   return candidates;
 }
 
-export function pickNextEpisode(
+export function buildCompletedEpisodes(
   showsWithEpisodes: ShowWithEpisodes[],
   progress: StationProgress
+): EpisodeCandidate[] {
+  const completedOrder = new Map<string, number>();
+  progress.completedEpisodeIds.forEach((id, idx) => {
+    completedOrder.set(id, idx);
+  });
+
+  const completed: EpisodeCandidate[] = [];
+  for (const show of showsWithEpisodes) {
+    for (const ep of show.episodes) {
+      const isMarkedCompleted = completedOrder.has(ep.id);
+      const isFullyPlayed = Boolean(ep.resume_point?.fully_played);
+      if (!isMarkedCompleted && !isFullyPlayed) continue;
+
+      completed.push({
+        episodeId: ep.id,
+        showId: show.showId,
+        showName: show.showName,
+        title: ep.name,
+        uri: ep.uri,
+        image: ep.images?.[0]?.url ?? show.showImage,
+        durationMs: ep.duration_ms,
+        initialPositionMs: 0,
+        releaseDate: ep.release_date,
+        description: ep.description || ep.html_description || '',
+        isInProgress: false,
+        provider: ep.provider ?? show.provider ?? 'spotify',
+      });
+    }
+  }
+
+  completed.sort((a, b) => {
+    const aIdx = completedOrder.get(a.episodeId) ?? -1;
+    const bIdx = completedOrder.get(b.episodeId) ?? -1;
+    if (aIdx !== bIdx) return bIdx - aIdx;
+    return b.releaseDate.localeCompare(a.releaseDate);
+  });
+
+  return completed;
+}
+
+export function pickNextEpisode(
+  showsWithEpisodes: ShowWithEpisodes[],
+  progress: StationProgress,
+  options?: { shufflePodcasts?: boolean; preferredNextEpisode?: EpisodeCandidate | null }
 ): EpisodeCandidate | null {
   // Si hay un episodio activo que todavía no terminó, lo retomamos directamente
   if (
@@ -209,7 +281,22 @@ export function pickNextEpisode(
     };
   }
 
-  const queue = buildEpisodeQueue(showsWithEpisodes, progress);
+  if (
+    options?.preferredNextEpisode &&
+    !progress.completedEpisodeIds.includes(options.preferredNextEpisode.episodeId)
+  ) {
+    const preferredId = options.preferredNextEpisode.episodeId;
+    const existsInShows = showsWithEpisodes.some((s) =>
+      s.episodes.some((ep) => ep.id === preferredId)
+    );
+    if (existsInShows) {
+      return options.preferredNextEpisode;
+    }
+  }
+
+  const queue = buildEpisodeQueue(showsWithEpisodes, progress, {
+    shufflePodcasts: options?.shufflePodcasts,
+  });
   return queue[0] ?? null;
 }
 
@@ -289,7 +376,8 @@ export function buildRadioRundown({
   let musicSeq = 0;
   const pushMusicSlots = (
     count: number,
-    blockReason: 'intro' | 'between_segments' | 'between_podcasts'
+    blockReason: 'intro' | 'between_segments' | 'between_podcasts',
+    isPlayed = false
   ) => {
     for (let i = 0; i < count && items.length < maxItems; i++) {
       const track = takeNextTrack();
@@ -299,6 +387,7 @@ export function buildRadioRundown({
         key: `m-${blockReason}-${musicSeq}-${track?.id ?? 'ctx'}`,
         blockReason,
         isCurrent: false,
+        ...(isPlayed ? { isPlayed: true } : {}),
         track,
         label: track?.name ?? `Canción de ${station.playlistName}`,
         subtitle: track
@@ -399,15 +488,15 @@ export function buildRadioRundown({
         : (ep.chapters ?? []);
     const startMs = isActiveEp ? currentEpisode!.positionMs : ep.initialPositionMs;
 
-    const rawSegments = buildEpisodeSegments(
+    const allSegments = buildEpisodeSegments(
       ep.durationMs,
-      startMs,
+      0,
       chapters,
       station.podcastBlockMinutes,
       station.preferChapters
     );
     const segments =
-      isActiveEp && effectiveMode === 'PLAYING_PODCAST' && rawSegments.length === 0
+      isActiveEp && effectiveMode === 'PLAYING_PODCAST' && allSegments.length === 0
         ? [
             {
               index: 1,
@@ -418,23 +507,35 @@ export function buildRadioRundown({
               cutReason: 'episode_end' as const,
             },
           ]
-        : rawSegments;
+        : allSegments;
+
+    let activeSegIdx = segments.findIndex((s) => startMs >= s.startMs && startMs < s.endMs);
+    if (activeSegIdx < 0) {
+      activeSegIdx =
+        startMs >= (segments[segments.length - 1]?.startMs ?? 0)
+          ? Math.max(0, segments.length - 1)
+          : 0;
+    }
+
+    const startSegIdx = isActiveEp && rundownMode === 'keep_played' ? 0 : activeSegIdx;
 
     if (epIdx > 0) {
       pushMusicSlots(station.songsBetweenPodcasts, 'between_podcasts');
     }
 
-    for (let segIdx = 0; segIdx < segments.length && items.length < maxItems; segIdx++) {
+    for (let segIdx = startSegIdx; segIdx < segments.length && items.length < maxItems; segIdx++) {
       const seg = segments[segIdx];
-      if (segIdx > 0) {
-        pushMusicSlots(station.songsBetweenSegments, 'between_segments');
+      if (segIdx > startSegIdx) {
+        const isPlayedMusic = isActiveEp && rundownMode === 'keep_played' && segIdx <= activeSegIdx;
+        pushMusicSlots(station.songsBetweenSegments, 'between_segments', isPlayedMusic);
         if (items.length >= maxItems) break;
       }
 
       items.push({
         kind: 'podcast_segment',
         key: `pod-${ep.episodeId}-${seg.index}`,
-        isCurrent: effectiveMode === 'PLAYING_PODCAST' && isActiveEp && segIdx === 0,
+        isCurrent: effectiveMode === 'PLAYING_PODCAST' && isActiveEp && segIdx === activeSegIdx,
+        isPlayed: isActiveEp && rundownMode === 'keep_played' && segIdx < activeSegIdx,
         episode: ep,
         segment: seg,
       });

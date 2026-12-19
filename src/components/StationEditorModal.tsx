@@ -70,6 +70,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
   const [podcastBlockMinutes, setPodcastBlockMinutes] = useState(12);
   const [preferChapters, setPreferChapters] = useState(true);
   const [shufflePlaylist, setShufflePlaylist] = useState(true);
+  const [shufflePodcasts, setShufflePodcasts] = useState(false);
 
   // Spotify library state
   const [spotifyPlaylists, setSpotifyPlaylists] = useState<SpotifyPlaylist[]>([]);
@@ -127,6 +128,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
       setPodcastBlockMinutes(editingStation.podcastBlockMinutes);
       setPreferChapters(editingStation.preferChapters);
       setShufflePlaylist(editingStation.shufflePlaylist);
+      setShufflePodcasts(Boolean(editingStation.shufflePodcasts));
     } else {
       setName('');
       setFrequency('98.5 FM');
@@ -139,6 +141,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
       setPodcastBlockMinutes(12);
       setPreferChapters(true);
       setShufflePlaylist(true);
+      setShufflePodcasts(false);
     }
 
     void (async () => {
@@ -373,6 +376,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
       podcastBlockMinutes,
       preferChapters,
       shufflePlaylist,
+      shufflePodcasts,
       createdAt: editingStation?.createdAt ?? Date.now(),
     };
 
@@ -970,6 +974,16 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
                   className="accent-[#1DB954] w-4 h-4"
                 />
                 Mezclar canciones de la playlist
+              </label>
+
+              <label className="flex items-center gap-2 text-xs text-white cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={shufflePodcasts}
+                  onChange={(e) => setShufflePodcasts(e.target.checked)}
+                  className="accent-[#F59E0B] w-4 h-4"
+                />
+                Mezclar episodios de podcast (mantiene los segmentos en orden)
               </label>
             </div>
           </div>

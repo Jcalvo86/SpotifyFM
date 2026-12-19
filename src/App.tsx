@@ -193,6 +193,14 @@ export function App() {
     saveSelectedStationId(station.id);
   };
 
+  const handleToggleShufflePodcasts = () => {
+    if (!selectedStation) return;
+    handleSaveStation({
+      ...selectedStation,
+      shufflePodcasts: !selectedStation.shufflePodcasts,
+    });
+  };
+
   const handleDeleteStation = (id: string) => {
     setStations((prev) => {
       const next = prev.filter((s) => s.id !== id);
@@ -258,9 +266,13 @@ export function App() {
     if (!window.documentPictureInPicture) return;
 
     try {
+      const hasYtPodcastVideo =
+        engine.activeProvider === 'youtube' &&
+        (engine.mode === 'PLAYING_PODCAST' ||
+          (engine.mode === 'PAUSED' && engine.lastActiveMode === 'PLAYING_PODCAST'));
       const win = await window.documentPictureInPicture.requestWindow({
         width: 375,
-        height: 375,
+        height: hasYtPodcastVideo ? 540 : 375,
       });
       copyStylesToPipWindow(win);
       win.document.title = selectedStation ? `${selectedStation.name} — Winamp` : 'Winamp — SpotifyFM';
@@ -273,7 +285,13 @@ export function App() {
     } catch (err) {
       console.warn('No se pudo abrir la ventana flotante:', err);
     }
-  }, [isPipSupported, selectedStation]);
+  }, [
+    engine.activeProvider,
+    engine.lastActiveMode,
+    engine.mode,
+    isPipSupported,
+    selectedStation,
+  ]);
 
   const handleLogout = () => {
     if (pipWindowRef.current) {
@@ -406,6 +424,8 @@ export function App() {
             <StationView
               station={selectedStation}
               mode={engine.mode}
+              activeProvider={engine.activeProvider}
+              lastActiveMode={engine.lastActiveMode}
               isLoading={engine.isLoading}
               spotifyReady={userSettings.providers.spotify && isAuthenticated}
               youtubeReady={userSettings.providers.youtube && youtubeReady}
@@ -414,13 +434,22 @@ export function App() {
               currentEpisode={engine.currentEpisode}
               cutPoint={engine.cutPoint}
               upcomingEpisodes={engine.upcomingEpisodes}
+              completedEpisodes={engine.completedEpisodes}
+              lastSkippedEpisode={engine.lastSkippedEpisode}
               rundown={engine.rundown}
               rundownMode={rundownMode}
               noNewEpisodesNotice={engine.noNewEpisodesNotice}
+              suspendVideoSlot={isFullscreenMiniOpen}
+              onSetYouTubeVideoSlot={engine.setYouTubeVideoSlot}
               onTogglePlayPause={() => void engine.togglePlayPause()}
               onSwitchToMusic={() => void engine.switchToMusicNow()}
               onSwitchToPodcast={() => void engine.switchToPodcastNow()}
               onSkipPodcast={() => void engine.skipCurrentPodcast()}
+              onUndoSkipEpisode={() => void engine.undoLastEpisodeSkip()}
+              onDismissLastSkipped={engine.clearLastSkippedEpisode}
+              onRestoreEpisode={(id, playNow) => void engine.restoreEpisodeToQueue(id, playNow)}
+              onClearCompletedEpisodes={engine.clearCompletedEpisodes}
+              onToggleShufflePodcasts={handleToggleShufflePodcasts}
               onRefreshEpisodes={() => void engine.refreshEpisodes()}
               onPlayEpisode={(ep, startMs) => void engine.playSpecificEpisode(ep, startMs)}
               onPlayTrack={(track, blockReason) => void engine.playSpecificTrack(track, blockReason)}
@@ -507,6 +536,8 @@ export function App() {
         station={selectedStation}
         stations={stations}
         mode={engine.mode}
+        activeProvider={engine.activeProvider}
+        lastActiveMode={engine.lastActiveMode}
         playback={engine.playback}
         displayProgressMs={engine.displayProgressMs}
         currentEpisode={engine.currentEpisode}
@@ -546,6 +577,7 @@ export function App() {
         onSwitchToPodcast={() => void engine.switchToPodcastNow()}
         onSkipPodcast={() => void engine.skipCurrentPodcast()}
         onRefreshEpisodes={() => void engine.refreshEpisodes()}
+        onSetYouTubeVideoSlot={engine.setYouTubeVideoSlot}
         onLogout={handleLogout}
       />
     </div>

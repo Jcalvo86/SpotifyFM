@@ -27,6 +27,7 @@ export function normalizeStation(s: RadioStation): RadioStation {
     songsBetweenSegments: Math.max(1, betweenSegments),
     songsBetweenPodcasts: Math.max(1, betweenPodcasts),
     songsPerBlock: betweenPodcasts,
+    shufflePodcasts: Boolean(s.shufflePodcasts),
   };
 }
 

@@ -6,14 +6,17 @@ import type {
   ActiveEpisodeState,
   CutPoint,
   EpisodeCandidate,
+  MediaProvider,
   RadioMode,
   RadioStation,
   RundownItem,
 } from '../types/radio';
+import { extractYouTubeVideoIdFromUri } from '../youtube/types';
 import { ErrorBoundary } from './ErrorBoundary';
 import { WinampEqualizerWindow } from './winamp/WinampEqualizerWindow';
 import { WinampMainWindow } from './winamp/WinampMainWindow';
 import { WinampPlaylistWindow } from './winamp/WinampPlaylistWindow';
+import { WinampVideoWindow } from './winamp/WinampVideoWindow';
 
 interface FloatingMiniPlayerProps {
   isPipOpen: boolean;
@@ -23,6 +26,8 @@ interface FloatingMiniPlayerProps {
   station: RadioStation | null;
   stations: RadioStation[];
   mode: RadioMode;
+  activeProvider: MediaProvider | null;
+  lastActiveMode: 'PLAYING_MUSIC' | 'PLAYING_PODCAST';
   playback: SpotifyPlaybackState | null;
   displayProgressMs: number;
   currentEpisode: ActiveEpisodeState | null;
@@ -59,6 +64,7 @@ interface FloatingMiniPlayerProps {
   onSwitchToPodcast: () => void;
   onSkipPodcast: () => void;
   onRefreshEpisodes: () => void;
+  onSetYouTubeVideoSlot: (el: HTMLElement | null) => void;
   onLogout: () => void;
 }
 
@@ -96,6 +102,8 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
   station,
   stations,
   mode,
+  activeProvider,
+  lastActiveMode,
   playback,
   displayProgressMs,
   currentEpisode,
@@ -130,11 +138,31 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
   onSwitchToPodcast,
   onSkipPodcast,
   onRefreshEpisodes,
+  onSetYouTubeVideoSlot,
   onLogout,
   isFullscreenMobile = false,
 }) => {
+  const isYouTubePodcastActive = Boolean(
+    currentEpisode &&
+      activeProvider === 'youtube' &&
+      (mode === 'PLAYING_PODCAST' || (mode === 'PAUSED' && lastActiveMode === 'PLAYING_PODCAST'))
+  );
+  const youtubeVideoId =
+    isYouTubePodcastActive && currentEpisode
+      ? extractYouTubeVideoIdFromUri(currentEpisode.uri) ?? currentEpisode.episodeId
+      : null;
+
   const [showPl, setShowPl] = useState(true);
   const [showEq, setShowEq] = useState(false);
+  const [showVideo, setShowVideo] = useState(isYouTubePodcastActive);
+  const prevYtPodcastRef = useRef(isYouTubePodcastActive);
+  useEffect(() => {
+    if (!prevYtPodcastRef.current && isYouTubePodcastActive) {
+      setShowVideo(true);
+    }
+    prevYtPodcastRef.current = isYouTubePodcastActive;
+  }, [isYouTubePodcastActive]);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [mobileZoom, setMobileZoom] = useState(() =>
     typeof window !== 'undefined' ? Math.min(1.45, Math.max(1, (window.innerWidth - 16) / 275)) : 1.25
   );
@@ -175,6 +203,19 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
       ? displayProgressMs
       : playback?.progress_ms ?? currentEpisode?.positionMs ?? 0;
 
+  const selectedItem = rundown.find((r) => r.key === selectedKey) ?? null;
+  const handleMainPlay = useCallback(() => {
+    if (selectedItem && !selectedItem.isCurrent) {
+      if (selectedItem.kind === 'podcast_segment') {
+        onPlayEpisode(selectedItem.episode, selectedItem.segment.startMs);
+      } else {
+        onPlayTrack(selectedItem.track, selectedItem.blockReason);
+      }
+      return;
+    }
+    onPlay();
+  }, [selectedItem, onPlayEpisode, onPlayTrack, onPlay]);
+
   return (
     <div
       ref={rootRef}
@@ -198,6 +239,7 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
           user={user}
           showEq={showEq}
           showPl={showPl}
+          showVideo={showVideo}
           showStations={false}
           isPipSupported={false}
           isPipOpen={true}
@@ -205,12 +247,13 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
           scale={effectiveScale}
           onToggleEq={() => setShowEq((v) => !v)}
           onTogglePl={() => setShowPl((v) => !v)}
+          onToggleVideo={() => setShowVideo((v) => !v)}
           onToggleStations={() => undefined}
           onTogglePip={onClosePip}
           onCycleScale={() => undefined}
           onEditStation={() => station && onEditStation(station)}
           onPrevious={onPrevious}
-          onPlay={onPlay}
+          onPlay={handleMainPlay}
           onPause={onPause}
           onStop={onStop}
           onNext={onNext}
@@ -223,6 +266,18 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
           onLogout={onLogout}
         />
 
+        {showVideo && (
+          <WinampVideoWindow
+            videoId={youtubeVideoId}
+            episodeTitle={currentEpisode?.title}
+            isPlaying={mode === 'PLAYING_PODCAST'}
+            currentProgressMs={currentProgressMs}
+            useSyncedIframe={!isFullscreenMobile}
+            onSetYouTubeVideoSlot={onSetYouTubeVideoSlot}
+            onClose={() => setShowVideo(false)}
+          />
+        )}
+
         {showEq && <WinampEqualizerWindow onClose={() => setShowEq(false)} />}
 
         {showPl && (
@@ -231,6 +286,8 @@ const FloatingMiniPlayerContent: React.FC<FloatingMiniPlayerContentProps> = ({
             stations={stations}
             mode={mode}
             rundown={rundown}
+            selectedKey={selectedKey}
+            onSelectKey={setSelectedKey}
             currentDurationMs={currentDurationMs}
             currentProgressMs={currentProgressMs}
             isPipSupported={false}

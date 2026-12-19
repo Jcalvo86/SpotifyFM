@@ -33,6 +33,7 @@ export interface RadioStation {
   podcastBlockMinutes: number;
   preferChapters: boolean;
   shufflePlaylist: boolean;
+  shufflePodcasts?: boolean;
   createdAt: number;
 }
 
@@ -69,6 +70,13 @@ export interface StationProgress {
   activeEpisode: ActiveEpisodeState | null;
   completedEpisodeIds: string[];
   recentTrackUris: string[];
+}
+
+export interface LastSkippedEpisode {
+  episodeId: string;
+  title: string;
+  showName: string;
+  previousActiveEpisode: ActiveEpisodeState | null;
 }
 
 export type RadioMode = 'IDLE' | 'PLAYING_MUSIC' | 'PLAYING_PODCAST' | 'PAUSED' | 'ERROR';

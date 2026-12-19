@@ -18,6 +18,7 @@ interface WinampMainWindowProps {
   user: SpotifyUser | null;
   showEq: boolean;
   showPl: boolean;
+  showVideo?: boolean;
   showStations: boolean;
   isPipSupported: boolean;
   isPipOpen: boolean;
@@ -25,6 +26,7 @@ interface WinampMainWindowProps {
   scale: number;
   onToggleEq: () => void;
   onTogglePl: () => void;
+  onToggleVideo?: () => void;
   onToggleStations: () => void;
   onTogglePip: () => void;
   onCycleScale: () => void;
@@ -56,6 +58,7 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
   user,
   showEq,
   showPl,
+  showVideo = false,
   showStations,
   isPipSupported,
   isPipOpen,
@@ -63,6 +66,7 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
   scale,
   onToggleEq,
   onTogglePl,
+  onToggleVideo,
   onToggleStations,
   onTogglePip,
   onCycleScale,
@@ -272,10 +276,10 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
 
   // Seek thumb is 29px wide inside 248px groove -> max left = 219px
   const seekThumbLeft = Math.round((progressPct / 100) * (248 - 29));
-  // Volume thumb is 14px wide inside 68px groove -> max left = 54px
-  const volThumbLeft = Math.round((localVolume / 100) * (68 - 14));
-  // Balance thumb is 14px wide inside 38px groove -> max left = 24px
-  const balThumbLeft = Math.round((balance / 100) * (38 - 14));
+  // Volume thumb is 14px wide inside 58px groove -> max left = 44px
+  const volThumbLeft = Math.round((localVolume / 100) * (58 - 14));
+  // Balance thumb is 14px wide inside 28px groove -> max left = 14px
+  const balThumbLeft = Math.round((balance / 100) * (28 - 14));
 
   const cutMarkerLeft =
     mode === 'PLAYING_PODCAST' && cutPoint && durationMs > 0
@@ -478,14 +482,14 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
             className="absolute flex items-center justify-between"
             style={{ left: 112, top: 44, width: 152, height: 14 }}
           >
-            {/* Volume slider (68px) */}
+            {/* Volume slider (58px) */}
             <div
               ref={volBarRef}
               onPointerDown={startVolDrag}
               title={`Volumen: ${localVolume}%`}
               className="winamp-vol-groove"
               style={{
-                width: 68,
+                width: 58,
                 background: `linear-gradient(90deg, ${volColor} ${localVolume}%, #11111c ${localVolume}%)`,
               }}
             >
@@ -496,14 +500,14 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
               </div>
             </div>
 
-            {/* Balance slider (38px) */}
+            {/* Balance slider (28px) */}
             <div
               ref={balBarRef}
               onPointerDown={startBalDrag}
               title="Balance L/R"
               className="winamp-vol-groove"
               style={{
-                width: 38,
+                width: 28,
                 background: 'linear-gradient(90deg, #161626 0%, #16b816 50%, #161626 100%)',
               }}
             >
@@ -514,14 +518,14 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
               </div>
             </div>
 
-            {/* EQ & PL buttons */}
-            <div className="flex items-center gap-[2px]">
+            {/* EQ, PL & VID buttons */}
+            <div className="flex items-center gap-[1px]">
               <button
                 type="button"
                 onClick={onToggleEq}
                 title="Mostrar/ocultar Ecualizador"
                 className={`winamp-btn ${showEq ? 'is-pressed' : ''}`}
-                style={{ width: 20, height: 12, fontSize: 6.5, fontWeight: 700, gap: 1 }}
+                style={{ width: 19, height: 12, fontSize: 6.5, fontWeight: 700, gap: 1 }}
               >
                 <span className={`winamp-led ${showEq ? 'on' : ''}`} />
                 EQ
@@ -531,11 +535,23 @@ export const WinampMainWindow: React.FC<WinampMainWindowProps> = ({
                 onClick={onTogglePl}
                 title="Mostrar/ocultar Playlist"
                 className={`winamp-btn ${showPl ? 'is-pressed' : ''}`}
-                style={{ width: 20, height: 12, fontSize: 6.5, fontWeight: 700, gap: 1 }}
+                style={{ width: 19, height: 12, fontSize: 6.5, fontWeight: 700, gap: 1 }}
               >
                 <span className={`winamp-led ${showPl ? 'on' : ''}`} />
                 PL
               </button>
+              {onToggleVideo && (
+                <button
+                  type="button"
+                  onClick={onToggleVideo}
+                  title="Mostrar/ocultar ventana de Video"
+                  className={`winamp-btn ${showVideo ? 'is-pressed' : ''}`}
+                  style={{ width: 22, height: 12, fontSize: 6, fontWeight: 700, gap: 1 }}
+                >
+                  <span className={`winamp-led ${showVideo ? 'on' : ''}`} />
+                  VID
+                </button>
+              )}
             </div>
           </div>
 

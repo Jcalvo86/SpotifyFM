@@ -1,10 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Ban,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FastForward,
+  History,
   Mic,
   MoreVertical,
   Music2,
@@ -12,8 +15,14 @@ import {
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   Scissors,
+  Shuffle,
   Sparkles,
+  Undo2,
+  Video,
+  VideoOff,
+  X,
 } from 'lucide-react';
 import { formatMs } from '../engine/chapterParser';
 import type { SpotifyTrack } from '../spotify/types';
@@ -21,15 +30,21 @@ import type {
   ActiveEpisodeState,
   CutPoint,
   EpisodeCandidate,
+  LastSkippedEpisode,
+  MediaProvider,
   RadioMode,
   RadioStation,
   RundownDisplayMode,
   RundownItem,
 } from '../types/radio';
 
+const SHOW_YT_PODCAST_VIDEO_KEY = 'spotifyfm_show_yt_podcast_video';
+
 interface StationViewProps {
   station: RadioStation | null;
   mode: RadioMode;
+  activeProvider: MediaProvider | null;
+  lastActiveMode: 'PLAYING_MUSIC' | 'PLAYING_PODCAST';
   isLoading: boolean;
   spotifyReady: boolean;
   youtubeReady: boolean;
@@ -38,13 +53,22 @@ interface StationViewProps {
   currentEpisode: ActiveEpisodeState | null;
   cutPoint: CutPoint | null;
   upcomingEpisodes: EpisodeCandidate[];
+  completedEpisodes: EpisodeCandidate[];
+  lastSkippedEpisode: LastSkippedEpisode | null;
   rundown: RundownItem[];
   rundownMode: RundownDisplayMode;
   noNewEpisodesNotice: boolean;
+  suspendVideoSlot?: boolean;
+  onSetYouTubeVideoSlot: (el: HTMLElement | null) => void;
   onTogglePlayPause: () => void;
   onSwitchToMusic: () => void;
   onSwitchToPodcast: () => void;
   onSkipPodcast: () => void;
+  onUndoSkipEpisode: () => void;
+  onDismissLastSkipped: () => void;
+  onRestoreEpisode: (episodeId: string, playNow?: boolean) => void;
+  onClearCompletedEpisodes: () => void;
+  onToggleShufflePodcasts: () => void;
   onRefreshEpisodes: () => void;
   onPlayEpisode: (ep: EpisodeCandidate, startMsOverride?: number) => void;
   onPlayTrack: (
@@ -61,19 +85,30 @@ interface StationViewProps {
 export const StationView: React.FC<StationViewProps> = ({
   station,
   mode,
+  activeProvider,
+  lastActiveMode,
   isLoading,
   spotifyReady,
   youtubeReady,
   currentEpisode,
   cutPoint,
   upcomingEpisodes,
+  completedEpisodes,
+  lastSkippedEpisode,
   rundown,
   rundownMode,
   noNewEpisodesNotice,
+  suspendVideoSlot = false,
+  onSetYouTubeVideoSlot,
   onTogglePlayPause,
   onSwitchToMusic,
   onSwitchToPodcast,
   onSkipPodcast,
+  onUndoSkipEpisode,
+  onDismissLastSkipped,
+  onRestoreEpisode,
+  onClearCompletedEpisodes,
+  onToggleShufflePodcasts,
   onRefreshEpisodes,
   onPlayEpisode,
   onPlayTrack,
@@ -84,6 +119,45 @@ export const StationView: React.FC<StationViewProps> = ({
   onOpenSettings,
 }) => {
   const [showRundownMenu, setShowRundownMenu] = useState(false);
+  const [showCompletedList, setShowCompletedList] = useState(false);
+  const [showPodcastVideo, setShowPodcastVideo] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SHOW_YT_PODCAST_VIDEO_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const videoSlotRef = useRef<HTMLDivElement | null>(null);
+
+  const isYouTubePodcastActive = Boolean(
+    station &&
+      currentEpisode &&
+      activeProvider === 'youtube' &&
+      (mode === 'PLAYING_PODCAST' || (mode === 'PAUSED' && lastActiveMode === 'PLAYING_PODCAST'))
+  );
+
+  useEffect(() => {
+    if (!suspendVideoSlot && isYouTubePodcastActive && showPodcastVideo && videoSlotRef.current) {
+      onSetYouTubeVideoSlot(videoSlotRef.current);
+    } else {
+      onSetYouTubeVideoSlot(null);
+    }
+    return () => {
+      onSetYouTubeVideoSlot(null);
+    };
+  }, [suspendVideoSlot, isYouTubePodcastActive, showPodcastVideo, onSetYouTubeVideoSlot]);
+
+  const handleTogglePodcastVideo = () => {
+    setShowPodcastVideo((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SHOW_YT_PODCAST_VIDEO_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
   if (!station) {
     return (
       <div className="h-full rounded-xl bg-gradient-to-b from-[#1f2923] via-[#121212] to-[#121212] border border-white/5 flex flex-col items-center justify-center p-8 text-center">
@@ -160,6 +234,7 @@ export const StationView: React.FC<StationViewProps> = ({
               {station.songsBetweenPodcasts === 1 ? 'canción' : 'canciones'} entre podcasts ·
               Bloques de {station.podcastBlockMinutes} min
               {station.preferChapters ? ' (o por capítulos)' : ''}
+              {station.shufflePodcasts ? ' · Episodios aleatorios' : ''}
             </p>
           </div>
         </div>
@@ -222,6 +297,20 @@ export const StationView: React.FC<StationViewProps> = ({
 
           <button
             type="button"
+            onClick={onToggleShufflePodcasts}
+            className={`rounded-full border text-xs sm:text-sm font-medium px-3.5 py-2.5 flex items-center gap-1.5 transition cursor-pointer ${
+              station.shufflePodcasts
+                ? 'bg-[#F59E0B]/15 border-[#F59E0B]/40 text-[#FBBF24] hover:bg-[#F59E0B]/25'
+                : 'bg-transparent border-white/15 text-[#B3B3B3] hover:text-white hover:bg-white/10'
+            }`}
+            title="Mezclar el orden de los episodios de podcast (mantiene los segmentos de cada episodio en orden)"
+          >
+            <Shuffle className="w-3.5 h-3.5" />
+            Episodios aleatorios
+          </button>
+
+          <button
+            type="button"
             onClick={() => onEditStation(station)}
             className="rounded-full bg-transparent hover:bg-white/10 text-[#B3B3B3] hover:text-white text-xs sm:text-sm font-medium px-3 py-2.5 transition cursor-pointer"
           >
@@ -270,10 +359,42 @@ export const StationView: React.FC<StationViewProps> = ({
           </div>
         )}
 
+        {lastSkippedEpisode && (
+          <div className="rounded-xl bg-[#202020] border border-[#F59E0B]/30 px-4 py-3 text-xs sm:text-sm text-white flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <span className="text-[#B3B3B3]">Saltaste: </span>
+              <strong className="text-white">{lastSkippedEpisode.title}</strong>
+              {lastSkippedEpisode.showName && (
+                <span className="text-[#B3B3B3]"> ({lastSkippedEpisode.showName})</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={onUndoSkipEpisode}
+                disabled={isLoading}
+                className="rounded-full bg-[#F59E0B] hover:bg-[#FBBF24] text-black font-bold text-xs px-3 py-1.5 flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                Volver a este episodio
+              </button>
+              <button
+                type="button"
+                onClick={onDismissLastSkipped}
+                className="p-1.5 rounded-full text-[#B3B3B3] hover:text-white hover:bg-white/10 transition cursor-pointer"
+                title="Cerrar aviso"
+                aria-label="Cerrar aviso"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Bloque de podcast en curso o en pausa */}
         {currentEpisode && mode !== 'PLAYING_MUSIC' && (
           <section className="rounded-xl bg-[#181818] border border-white/5 p-5">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h2 className="text-sm font-bold uppercase tracking-wider text-[#B3B3B3] flex items-center gap-2">
                 {mode === 'PLAYING_PODCAST' ? (
                   <>
@@ -288,18 +409,41 @@ export const StationView: React.FC<StationViewProps> = ({
                 )}
               </h2>
 
-              {cutPoint && mode === 'PLAYING_PODCAST' && (
-                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F59E0B] bg-[#F59E0B]/10 px-2.5 py-1 rounded-full">
-                  <Scissors className="w-3.5 h-3.5" />
-                  Corte a las {formatMs(cutPoint.cutAtMs)} (
-                  {cutPoint.reason === 'chapter'
-                    ? 'fin de tema'
-                    : cutPoint.reason === 'episode_end'
-                      ? 'fin del episodio'
-                      : 'temporizador'}
-                  )
-                </span>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {isYouTubePodcastActive && (
+                  <button
+                    type="button"
+                    onClick={handleTogglePodcastVideo}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-white/90 hover:text-white bg-white/10 hover:bg-white/15 border border-white/10 px-2.5 py-1 rounded-full transition cursor-pointer"
+                    title={showPodcastVideo ? 'Ocultar video de YouTube' : 'Mostrar video de YouTube'}
+                  >
+                    {showPodcastVideo ? (
+                      <>
+                        <VideoOff className="w-3.5 h-3.5" />
+                        Ocultar video
+                      </>
+                    ) : (
+                      <>
+                        <Video className="w-3.5 h-3.5" />
+                        Mostrar video
+                      </>
+                    )}
+                  </button>
+                )}
+
+                {cutPoint && mode === 'PLAYING_PODCAST' && (
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F59E0B] bg-[#F59E0B]/10 px-2.5 py-1 rounded-full">
+                    <Scissors className="w-3.5 h-3.5" />
+                    Corte a las {formatMs(cutPoint.cutAtMs)} (
+                    {cutPoint.reason === 'chapter'
+                      ? 'fin de tema'
+                      : cutPoint.reason === 'episode_end'
+                        ? 'fin del episodio'
+                        : 'temporizador'}
+                    )
+                  </span>
+                )}
+              </div>
             </div>
 
             <div>
@@ -329,6 +473,13 @@ export const StationView: React.FC<StationViewProps> = ({
                   Saltar episodio
                 </button>
               </div>
+
+              {isYouTubePodcastActive && showPodcastVideo && (
+                <div
+                  ref={videoSlotRef}
+                  className="w-full max-w-2xl aspect-video rounded-xl bg-black/70 border border-white/10 overflow-hidden mb-4"
+                />
+              )}
 
               {currentEpisode.chapters.length > 0 && (
                 <div className="mt-3 pt-3 border-t border-white/5">
@@ -631,6 +782,84 @@ export const StationView: React.FC<StationViewProps> = ({
             </div>
           )}
         </section>
+
+        {completedEpisodes.length > 0 && (
+          <section className="rounded-xl bg-[#181818] border border-white/5 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCompletedList((v) => !v)}
+                className="flex items-center gap-2 text-sm font-bold text-[#D1D5DB] hover:text-white transition cursor-pointer"
+              >
+                <History className="w-4 h-4 text-[#F59E0B]" />
+                <span>
+                  Episodios escuchados / saltados ({completedEpisodes.length})
+                </span>
+                {showCompletedList ? (
+                  <ChevronUp className="w-4 h-4 text-[#B3B3B3]" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-[#B3B3B3]" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onClearCompletedEpisodes}
+                className="text-xs font-semibold text-[#B3B3B3] hover:text-white flex items-center gap-1.5 px-2.5 py-1 rounded-full hover:bg-white/10 transition cursor-pointer"
+                title="Restaurar todos los episodios marcados como escuchados en esta estación"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Restaurar todos
+              </button>
+            </div>
+
+            {showCompletedList && (
+              <div className="mt-3 space-y-2">
+                <p className="text-[11px] text-[#B3B3B3]">
+                  Se guardan automáticamente en este navegador para no repetir lo que ya escuchaste o
+                  saltaste. Podés devolver cualquiera a la cola o reproducirlo de nuevo.
+                </p>
+                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">
+                  {completedEpisodes.map((ep) => (
+                    <div
+                      key={ep.episodeId}
+                      className="flex items-center justify-between gap-3 p-2 rounded-lg bg-black/30 hover:bg-black/45 transition"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-white truncate">{ep.title}</p>
+                        <p className="text-[11px] text-[#B3B3B3] truncate">
+                          {ep.showName}
+                          {ep.durationMs > 0 ? ` · ${formatMs(ep.durationMs)}` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onRestoreEpisode(ep.episodeId, true)}
+                          disabled={isLoading}
+                          className="rounded-full bg-[#F59E0B]/15 hover:bg-[#F59E0B]/25 border border-[#F59E0B]/30 text-[#FBBF24] hover:text-white text-[11px] font-semibold px-2.5 py-1 flex items-center gap-1 transition cursor-pointer disabled:opacity-40"
+                          title="Reproducir este episodio desde el principio"
+                        >
+                          <Play className="w-3 h-3 fill-current" />
+                          Reproducir
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRestoreEpisode(ep.episodeId, false)}
+                          className="rounded-full bg-white/10 hover:bg-white/15 text-white text-[11px] font-semibold px-2.5 py-1 flex items-center gap-1 transition cursor-pointer"
+                          title="Devolver a la cola pendiente"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          Devolver
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
       </div>
     </div>
   );

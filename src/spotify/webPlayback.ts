@@ -69,6 +69,7 @@ export interface WebPlayerHookState {
   needsStreamingReauth: boolean;
   webPlayerError: string | null;
   activateWebPlayer: () => Promise<void>;
+  reconnectWebPlayer: () => Promise<string | null>;
   resumeWebPlayer: () => Promise<boolean>;
   pauseWebPlayer: () => Promise<boolean>;
   seekWebPlayer: (positionMs: number) => Promise<boolean>;
@@ -81,11 +82,178 @@ export function useSpotifyWebPlayer(isAuthenticated: boolean): WebPlayerHookStat
   const [needsStreamingReauth, setNeedsStreamingReauth] = useState(false);
   const [webPlayerError, setWebPlayerError] = useState<string | null>(null);
   const playerRef = useRef<SpotifySdkPlayer | null>(null);
+  const mountedRef = useRef(true);
+  const generationRef = useRef(0);
+  const reconnectPromiseRef = useRef<Promise<string | null> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const disconnectCurrentPlayer = useCallback(() => {
+    generationRef.current += 1;
+    if (playerRef.current) {
+      try {
+        playerRef.current.disconnect();
+      } catch {
+        // Ignore disconnect errors on stale SDK instances
+      }
+      playerRef.current = null;
+    }
+    if (mountedRef.current) {
+      setWebDeviceId(null);
+      setWebPlayerReady(false);
+    }
+  }, []);
+
+  const connectPlayer = useCallback(async (): Promise<string | null> => {
+    if (!isAuthenticated || !hasStreamingScope()) {
+      return null;
+    }
+
+    const gen = generationRef.current + 1;
+    generationRef.current = gen;
+
+    if (playerRef.current) {
+      try {
+        playerRef.current.disconnect();
+      } catch {
+        // Ignore disconnect errors on stale SDK instances
+      }
+      playerRef.current = null;
+    }
+
+    if (mountedRef.current) {
+      setWebPlayerReady(false);
+      setWebDeviceId(null);
+    }
+
+    try {
+      await loadSpotifyWebPlaybackSdk();
+      if (!mountedRef.current || generationRef.current !== gen || !window.Spotify?.Player) {
+        return null;
+      }
+
+      return await new Promise<string | null>((resolve) => {
+        let settled = false;
+        const finish = (deviceId: string | null) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeoutId);
+          resolve(deviceId);
+        };
+
+        const timeoutId = window.setTimeout(() => {
+          finish(null);
+        }, 6000);
+
+        const player = new window.Spotify!.Player({
+          name: 'SpotifyFM (Chrome)',
+          getOAuthToken: (cb) => {
+            void getValidAccessToken().then((token) => {
+              if (token) cb(token);
+            });
+          },
+          volume: 0.8,
+        });
+
+        player.addListener('ready', (payload) => {
+          if (!mountedRef.current || generationRef.current !== gen) {
+            finish(null);
+            return;
+          }
+          const data = payload as { device_id?: string };
+          if (data?.device_id) {
+            setWebDeviceId(data.device_id);
+            setWebPlayerReady(true);
+            setWebPlayerError(null);
+            finish(data.device_id);
+          } else {
+            finish(null);
+          }
+        });
+
+        player.addListener('not_ready', () => {
+          if (!mountedRef.current || generationRef.current !== gen) return;
+          setWebPlayerReady(false);
+          setWebDeviceId(null);
+        });
+
+        player.addListener('initialization_error', (payload) => {
+          if (!mountedRef.current || generationRef.current !== gen) {
+            finish(null);
+            return;
+          }
+          const data = payload as { message?: string };
+          setWebPlayerReady(false);
+          setWebDeviceId(null);
+          setWebPlayerError(data?.message ?? 'No se pudo inicializar el reproductor de Chrome.');
+          finish(null);
+        });
+
+        player.addListener('authentication_error', (payload) => {
+          if (!mountedRef.current || generationRef.current !== gen) {
+            finish(null);
+            return;
+          }
+          const data = payload as { message?: string };
+          setNeedsStreamingReauth(true);
+          setWebPlayerReady(false);
+          setWebDeviceId(null);
+          setWebPlayerError(data?.message ?? 'Permiso de streaming requerido.');
+          finish(null);
+        });
+
+        player.addListener('account_error', (payload) => {
+          if (!mountedRef.current || generationRef.current !== gen) {
+            finish(null);
+            return;
+          }
+          const data = payload as { message?: string };
+          setWebPlayerError(
+            data?.message ?? 'El reproductor integrado requiere Spotify Premium.'
+          );
+          finish(null);
+        });
+
+        playerRef.current = player;
+        void player.connect().then((connected) => {
+          if (!connected) {
+            finish(null);
+          }
+        }).catch(() => {
+          finish(null);
+        });
+      });
+    } catch (err) {
+      if (mountedRef.current && generationRef.current === gen) {
+        setWebPlayerError(
+          err instanceof Error ? err.message : 'No se pudo iniciar el reproductor de Chrome.'
+        );
+      }
+      return null;
+    }
+  }, [isAuthenticated]);
+
+  const reconnectWebPlayer = useCallback(async (): Promise<string | null> => {
+    if (reconnectPromiseRef.current) {
+      return reconnectPromiseRef.current;
+    }
+    const promise = connectPlayer().finally(() => {
+      if (reconnectPromiseRef.current === promise) {
+        reconnectPromiseRef.current = null;
+      }
+    });
+    reconnectPromiseRef.current = promise;
+    return promise;
+  }, [connectPlayer]);
 
   useEffect(() => {
     if (!isAuthenticated) {
-      setWebDeviceId(null);
-      setWebPlayerReady(false);
+      disconnectCurrentPlayer();
       setNeedsStreamingReauth(false);
       setWebPlayerError(null);
       return;
@@ -97,75 +265,29 @@ export function useSpotifyWebPlayer(isAuthenticated: boolean): WebPlayerHookStat
     }
 
     setNeedsStreamingReauth(false);
-    let cancelled = false;
+    void connectPlayer();
 
-    void (async () => {
-      try {
-        await loadSpotifyWebPlaybackSdk();
-        if (cancelled || !window.Spotify?.Player) return;
-
-        const player = new window.Spotify.Player({
-          name: 'SpotifyFM (Chrome)',
-          getOAuthToken: (cb) => {
-            void getValidAccessToken().then((token) => {
-              if (token) cb(token);
-            });
-          },
-          volume: 0.8,
-        });
-
-        player.addListener('ready', (payload) => {
-          if (cancelled) return;
-          const data = payload as { device_id?: string };
-          if (data?.device_id) {
-            setWebDeviceId(data.device_id);
-            setWebPlayerReady(true);
-            setWebPlayerError(null);
-          }
-        });
-
-        player.addListener('not_ready', () => {
-          if (cancelled) return;
-          setWebPlayerReady(false);
-        });
-
-        player.addListener('authentication_error', (payload) => {
-          if (cancelled) return;
-          const data = payload as { message?: string };
-          setNeedsStreamingReauth(true);
-          setWebPlayerReady(false);
-          setWebPlayerError(data?.message ?? 'Permiso de streaming requerido.');
-        });
-
-        player.addListener('account_error', (payload) => {
-          if (cancelled) return;
-          const data = payload as { message?: string };
-          setWebPlayerError(
-            data?.message ?? 'El reproductor integrado requiere Spotify Premium.'
-          );
-        });
-
-        playerRef.current = player;
-        await player.connect();
-      } catch (err) {
-        if (!cancelled) {
-          setWebPlayerError(
-            err instanceof Error ? err.message : 'No se pudo iniciar el reproductor de Chrome.'
-          );
-        }
+    const handlePageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        disconnectCurrentPlayer();
       }
-    })();
+    };
+
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        void reconnectWebPlayer();
+      }
+    };
+
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
 
     return () => {
-      cancelled = true;
-      if (playerRef.current) {
-        playerRef.current.disconnect();
-        playerRef.current = null;
-      }
-      setWebDeviceId(null);
-      setWebPlayerReady(false);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
+      disconnectCurrentPlayer();
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, connectPlayer, disconnectCurrentPlayer, reconnectWebPlayer]);
 
   const activateWebPlayer = useCallback(async () => {
     try {
@@ -220,6 +342,7 @@ export function useSpotifyWebPlayer(isAuthenticated: boolean): WebPlayerHookStat
     needsStreamingReauth,
     webPlayerError,
     activateWebPlayer,
+    reconnectWebPlayer,
     resumeWebPlayer,
     pauseWebPlayer,
     seekWebPlayer,

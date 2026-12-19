@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getNextCutPoint } from '../engine/chapterParser';
 import {
+  buildCompletedEpisodes,
   buildEpisodeQueue,
   buildRadioRundown,
   candidateToActiveEpisode,
@@ -8,6 +9,7 @@ import {
   isEpisodeNearEnd,
   pickMusicBlock,
   pickNextEpisode,
+  restoreEpisodeInProgress,
   skipEpisodeInProgress,
   type ShowWithEpisodes,
 } from '../engine/radioScheduler';
@@ -51,6 +53,7 @@ import type {
   ActiveEpisodeState,
   CutPoint,
   EpisodeCandidate,
+  LastSkippedEpisode,
   MediaProvider,
   RadioMode,
   RadioStation,
@@ -147,6 +150,8 @@ export function useRadioEngine(
   const [currentEpisode, setCurrentEpisode] = useState<ActiveEpisodeState | null>(null);
   const [cutPoint, setCutPoint] = useState<CutPoint | null>(null);
   const [upcomingEpisodes, setUpcomingEpisodes] = useState<EpisodeCandidate[]>([]);
+  const [completedEpisodes, setCompletedEpisodes] = useState<EpisodeCandidate[]>([]);
+  const [lastSkippedEpisode, setLastSkippedEpisode] = useState<LastSkippedEpisode | null>(null);
   const [sessionHistory, setSessionHistory] = useState<RundownItem[]>([]);
   const [noNewEpisodesNotice, setNoNewEpisodesNotice] = useState<boolean>(false);
   const [unembeddableUris, setUnembeddableUris] = useState<string[]>(() => loadUnembeddableUris());
@@ -185,6 +190,7 @@ export function useRadioEngine(
     webPlayerReady,
     needsStreamingReauth,
     activateWebPlayer,
+    reconnectWebPlayer,
     resumeWebPlayer,
     pauseWebPlayer,
     seekWebPlayer,
@@ -222,9 +228,19 @@ export function useRadioEngine(
     }, [])
   );
 
+  const webDeviceIdRef = useRef<string | null>(webDeviceId);
+  const webPlayerReadyRef = useRef<boolean>(webPlayerReady);
+  webDeviceIdRef.current = webDeviceId;
+  webPlayerReadyRef.current = webPlayerReady;
+
   const isUsingWebPlayer = useCallback(
-    () => Boolean(webDeviceId && (deviceIdRef.current === webDeviceId || !deviceIdRef.current)),
-    [webDeviceId]
+    () =>
+      Boolean(
+        webDeviceIdRef.current &&
+          webPlayerReadyRef.current &&
+          (deviceIdRef.current === webDeviceIdRef.current || !deviceIdRef.current)
+      ),
+    []
   );
 
   const cachedTracksRef = useRef<{ playlistId: string; provider: MediaProvider; tracks: SpotifyTrack[] } | null>(null);
@@ -240,6 +256,7 @@ export function useRadioEngine(
   const musicBlockRef = useRef<SpotifyTrack[]>(currentMusicBlock);
   const trackIndexRef = useRef<number>(currentTrackIndex);
   const episodeRef = useRef<ActiveEpisodeState | null>(currentEpisode);
+  const upcomingEpisodesRef = useRef<EpisodeCandidate[]>(upcomingEpisodes);
   const cutPointRef = useRef<CutPoint | null>(cutPoint);
   const deviceIdRef = useRef<string | null>(selectedDeviceId);
   const activeDeviceMetaRef = useRef<SpotifyDevice | null>(null);
@@ -255,6 +272,7 @@ export function useRadioEngine(
   musicBlockRef.current = currentMusicBlock;
   trackIndexRef.current = currentTrackIndex;
   episodeRef.current = currentEpisode;
+  upcomingEpisodesRef.current = upcomingEpisodes;
   cutPointRef.current = cutPoint;
   deviceIdRef.current = selectedDeviceId;
 
@@ -271,9 +289,10 @@ export function useRadioEngine(
     try {
       const apiList = await getDevices();
       const list = [...apiList];
-      if (webDeviceId && !list.some((d) => d.id === webDeviceId)) {
+      const currentWebId = webDeviceIdRef.current;
+      if (currentWebId && webPlayerReadyRef.current && !list.some((d) => d.id === currentWebId)) {
         list.unshift({
-          id: webDeviceId,
+          id: currentWebId,
           name: 'SpotifyFM (Chrome)',
           type: 'Computer',
           is_active: false,
@@ -297,7 +316,7 @@ export function useRadioEngine(
       console.warn('No se pudieron cargar los dispositivos:', err);
       return [];
     }
-  }, [isSpotifyActive, webDeviceId]);
+  }, [isSpotifyActive]);
 
   const selectDevice = useCallback(async (deviceId: string) => {
     setSelectedDeviceId(deviceId);
@@ -310,92 +329,174 @@ export function useRadioEngine(
     }
   }, [refreshDevices]);
 
+  const ensureDevice = useCallback(
+    async (options?: { forceRefresh?: boolean; reconnectWeb?: boolean }): Promise<string> => {
+      await activateWebPlayer();
+
+      const forceRefresh = options?.forceRefresh ?? false;
+      const reconnectWeb = options?.reconnectWeb ?? false;
+
+      if (
+        !forceRefresh &&
+        deviceIdRef.current &&
+        ((activeDeviceMetaRef.current?.id === deviceIdRef.current &&
+          activeDeviceMetaRef.current.is_active) ||
+          (deviceIdRef.current === webDeviceIdRef.current && webPlayerReadyRef.current))
+      ) {
+        return deviceIdRef.current;
+      }
+
+      if (forceRefresh) {
+        activeDeviceMetaRef.current = null;
+        if (reconnectWeb && isSpotifyActive && !needsStreamingReauth) {
+          const freshWebId = await reconnectWebPlayer();
+          if (freshWebId) {
+            webDeviceIdRef.current = freshWebId;
+            webPlayerReadyRef.current = true;
+            deviceIdRef.current = freshWebId;
+            setSelectedDeviceId(freshWebId);
+            saveSelectedDeviceId(freshWebId);
+            activeDeviceMetaRef.current = {
+              id: freshWebId,
+              name: 'SpotifyFM (Chrome)',
+              type: 'Computer',
+              is_active: false,
+              is_private_session: false,
+              is_restricted: false,
+              volume_percent: 80,
+            };
+            await activateWebPlayer();
+            await transferPlayback(freshWebId, false).catch(() => undefined);
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            return freshWebId;
+          }
+        }
+      }
+
+      const list = await refreshDevices();
+      const available = list.filter((d) => d.id && !d.is_restricted);
+      const saved =
+        !forceRefresh && deviceIdRef.current
+          ? available.find((d) => d.id === deviceIdRef.current)
+          : undefined;
+      const active = available.find((d) => d.is_active);
+      const currentWebId = webDeviceIdRef.current;
+      const webDev =
+        currentWebId && webPlayerReadyRef.current
+          ? available.find((d) => d.id === currentWebId)
+          : undefined;
+      const chosen = (saved?.is_active ? saved : undefined) ?? active ?? saved ?? webDev ?? available[0];
+
+      if (!chosen?.id) {
+        if (!reconnectWeb && isSpotifyActive && !needsStreamingReauth) {
+          const freshWebId = await reconnectWebPlayer();
+          if (freshWebId) {
+            webDeviceIdRef.current = freshWebId;
+            webPlayerReadyRef.current = true;
+            deviceIdRef.current = freshWebId;
+            setSelectedDeviceId(freshWebId);
+            saveSelectedDeviceId(freshWebId);
+            activeDeviceMetaRef.current = {
+              id: freshWebId,
+              name: 'SpotifyFM (Chrome)',
+              type: 'Computer',
+              is_active: false,
+              is_private_session: false,
+              is_restricted: false,
+              volume_percent: 80,
+            };
+            await activateWebPlayer();
+            await transferPlayback(freshWebId, false).catch(() => undefined);
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            return freshWebId;
+          }
+        }
+
+        if (needsStreamingReauth) {
+          throw new Error(
+            'No hay ningún dispositivo de Spotify abierto. Tocá "Activar reproductor en Chrome" en el menú de dispositivos para escuchar directamente en el navegador.'
+          );
+        }
+        throw new Error(
+          'No hay ningún dispositivo de Spotify disponible. Abrí Spotify en tu PC o celular y volvé a intentar.'
+        );
+      }
+      activeDeviceMetaRef.current = chosen;
+      if (chosen.id !== deviceIdRef.current) {
+        deviceIdRef.current = chosen.id;
+        setSelectedDeviceId(chosen.id);
+        saveSelectedDeviceId(chosen.id);
+      }
+      if (!chosen.is_active) {
+        await transferPlayback(chosen.id, false).catch(() => undefined);
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
+      return chosen.id;
+    },
+    [activateWebPlayer, isSpotifyActive, needsStreamingReauth, reconnectWebPlayer, refreshDevices]
+  );
+
   const runPlayWithActivation = useCallback(
     async (
       deviceId: string,
       commandLabel: string,
       playFn: (targetDeviceId?: string) => Promise<void>
     ) => {
-      try {
-        await playFn(deviceId);
-      } catch (err) {
-        if (
-          err instanceof SpotifyApiError &&
-          err.message.toLowerCase().includes('restriction violated')
-        ) {
-          await transferPlayback(deviceId, true).catch(() => undefined);
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          try {
-            await playFn(undefined);
-            return;
-          } catch (retryErr) {
-            if (
-              retryErr instanceof SpotifyApiError &&
-              retryErr.message.toLowerCase().includes('restriction violated')
-            ) {
-              const dev = activeDeviceMetaRef.current;
-              const devLabel = dev ? `${dev.name} (${dev.type})` : deviceId;
-              const isWebPlayer =
-                dev?.name?.toLowerCase().includes('web player') ||
-                dev?.type?.toLowerCase().includes('web');
-              const hint = isWebPlayer
-                ? 'En Chrome/Edge, el Web Player de open.spotify.com bloquea autoplay remoto hasta que toques Play una vez en esa pestaña (o usá la app de Spotify Desktop/celular).'
-                : 'Abrí esa app de Spotify, dale Play 1 segundo manualmente para despertarla (o elegí otro dispositivo abajo a la derecha) y verificá que tu cuenta tenga Spotify Premium.';
-              throw new Error(
-                `Spotify rechazó el comando "${commandLabel}" en "${devLabel}" (Restriction violated). ${hint}`
-              );
+      const executeWithRestrictionFallback = async (targetDeviceId: string) => {
+        try {
+          await playFn(targetDeviceId);
+        } catch (err) {
+          if (
+            err instanceof SpotifyApiError &&
+            err.message.toLowerCase().includes('restriction violated')
+          ) {
+            await transferPlayback(targetDeviceId, true).catch(() => undefined);
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            try {
+              await playFn(undefined);
+              return;
+            } catch (retryErr) {
+              if (
+                retryErr instanceof SpotifyApiError &&
+                retryErr.message.toLowerCase().includes('restriction violated')
+              ) {
+                const dev = activeDeviceMetaRef.current;
+                const devLabel = dev ? `${dev.name} (${dev.type})` : targetDeviceId;
+                const isWebPlayer =
+                  dev?.name?.toLowerCase().includes('web player') ||
+                  dev?.type?.toLowerCase().includes('web');
+                const hint = isWebPlayer
+                  ? 'En Chrome/Edge, el Web Player de open.spotify.com bloquea autoplay remoto hasta que toques Play una vez en esa pestaña (o usá la app de Spotify Desktop/celular).'
+                  : 'Abrí esa app de Spotify, dale Play 1 segundo manualmente para despertarla (o elegí otro dispositivo abajo a la derecha) y verificá que tu cuenta tenga Spotify Premium.';
+                throw new Error(
+                  `Spotify rechazó el comando "${commandLabel}" en "${devLabel}" (Restriction violated). ${hint}`
+                );
+              }
+              throw retryErr;
             }
-            throw retryErr;
           }
+          throw err;
+        }
+      };
+
+      try {
+        await executeWithRestrictionFallback(deviceId);
+      } catch (err) {
+        if (err instanceof SpotifyApiError && err.status === 404) {
+          const wasWebDevice =
+            deviceId === webDeviceIdRef.current || !webPlayerReadyRef.current;
+          const recoveredDeviceId = await ensureDevice({
+            forceRefresh: true,
+            reconnectWeb: wasWebDevice,
+          });
+          await executeWithRestrictionFallback(recoveredDeviceId);
+          return;
         }
         throw err;
       }
     },
-    []
+    [ensureDevice]
   );
-
-  const ensureDevice = useCallback(async (): Promise<string> => {
-    await activateWebPlayer();
-
-    if (
-      deviceIdRef.current &&
-      ((activeDeviceMetaRef.current?.id === deviceIdRef.current &&
-        activeDeviceMetaRef.current.is_active) ||
-        (deviceIdRef.current === webDeviceId && webPlayerReady))
-    ) {
-      return deviceIdRef.current;
-    }
-
-    const list = await refreshDevices();
-    const available = list.filter((d) => d.id && !d.is_restricted);
-    const saved = deviceIdRef.current
-      ? available.find((d) => d.id === deviceIdRef.current)
-      : undefined;
-    const active = available.find((d) => d.is_active);
-    const webDev = webDeviceId ? available.find((d) => d.id === webDeviceId) : undefined;
-    const chosen = (saved?.is_active ? saved : undefined) ?? active ?? saved ?? webDev ?? available[0];
-
-    if (!chosen?.id) {
-      if (needsStreamingReauth) {
-        throw new Error(
-          'No hay ningún dispositivo de Spotify abierto. Tocá "Activar reproductor en Chrome" en el menú de dispositivos para escuchar directamente en el navegador.'
-        );
-      }
-      throw new Error(
-        'No hay ningún dispositivo de Spotify disponible. Abrí Spotify en tu PC o celular y volvé a intentar.'
-      );
-    }
-    activeDeviceMetaRef.current = chosen;
-    if (chosen.id !== deviceIdRef.current) {
-      setSelectedDeviceId(chosen.id);
-      saveSelectedDeviceId(chosen.id);
-    }
-    if (!chosen.is_active) {
-      await transferPlayback(chosen.id, false).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, 350));
-    }
-    return chosen.id;
-  }, [activateWebPlayer, needsStreamingReauth, refreshDevices, webDeviceId, webPlayerReady]);
 
   const pauseOtherProvider = useCallback(
     async (nextProvider: MediaProvider) => {
@@ -500,9 +601,13 @@ export function useRadioEngine(
       }
 
       const progress = getStationProgress(targetStation.id);
-      const queue = buildEpisodeQueue(showsData, progress);
+      const queue = buildEpisodeQueue(showsData, progress, {
+        shufflePodcasts: Boolean(targetStation.shufflePodcasts),
+      });
+      const completed = buildCompletedEpisodes(showsData, progress);
       setPlaylistTracks(tracks);
       setUpcomingEpisodes(queue);
+      setCompletedEpisodes(completed);
       if (progress.activeEpisode) {
         setCurrentEpisode(progress.activeEpisode);
       }
@@ -552,9 +657,11 @@ export function useRadioEngine(
     setCurrentTrackIndex(0);
     setCutPoint(null);
     setSessionHistory([]);
+    setLastSkippedEpisode(null);
 
     if (!station || !hasAnyProvider) {
       setUpcomingEpisodes([]);
+      setCompletedEpisodes([]);
       setCurrentEpisode(null);
       setMode('IDLE');
       return;
@@ -572,6 +679,18 @@ export function useRadioEngine(
       }
     })();
   }, [station?.id, hasAnyProvider, isSpotifyActive, isYouTubeActive, loadStationMedia]);
+
+  useEffect(() => {
+    if (!station) return;
+    if (cachedShowsRef.current?.stationId !== station.id) return;
+    const progress = getStationProgress(station.id);
+    setUpcomingEpisodes(
+      buildEpisodeQueue(cachedShowsRef.current.data, progress, {
+        shufflePodcasts: Boolean(station.shufflePodcasts),
+      })
+    );
+    setCompletedEpisodes(buildCompletedEpisodes(cachedShowsRef.current.data, progress));
+  }, [station?.id, station?.shufflePodcasts]);
 
   const startMusicBlock = useCallback(
     async (
@@ -718,7 +837,12 @@ export function useRadioEngine(
     ) => {
       const { showsData, progress } = await loadStationMedia(targetStation, false);
 
-      const candidate = specificEpisode ?? pickNextEpisode(showsData, progress);
+      const candidate =
+        specificEpisode ??
+        pickNextEpisode(showsData, progress, {
+          shufflePodcasts: Boolean(targetStation.shufflePodcasts),
+          preferredNextEpisode: upcomingEpisodesRef.current[0] ?? null,
+        });
       if (!candidate) {
         setNoNewEpisodesNotice(true);
         await startMusicBlock(targetStation, explicitDeviceId);
@@ -791,7 +915,16 @@ export function useRadioEngine(
       lastPausedModeRef.current = 'PLAYING_PODCAST';
       setLastActiveMode('PLAYING_PODCAST');
       setMode('PLAYING_PODCAST');
-      setUpcomingEpisodes(buildEpisodeQueue(showsData, nextProgress));
+      setUpcomingEpisodes((prev) => {
+        if (targetStation.shufflePodcasts && prev.length > 0) {
+          const rest = prev.filter((item) => item.episodeId !== candidate.episodeId);
+          return [{ ...candidate, initialPositionMs: activeEp.positionMs, isInProgress: true }, ...rest];
+        }
+        return buildEpisodeQueue(showsData, nextProgress, {
+          shufflePodcasts: Boolean(targetStation.shufflePodcasts),
+        });
+      });
+      setCompletedEpisodes(buildCompletedEpisodes(showsData, nextProgress));
       syncProgressAnchor(activeEp.positionMs, activeEp.durationMs, true);
     },
     [ensureDevice, loadStationMedia, runPlayWithActivation, startMusicBlock, syncProgressAnchor]
@@ -1001,11 +1134,26 @@ export function useRadioEngine(
         }
         return;
       }
-      await skipToPrevious(deviceIdRef.current);
+      const currentDeviceId = deviceIdRef.current ?? (await ensureDevice());
+      try {
+        await skipToPrevious(currentDeviceId);
+      } catch (err) {
+        if (err instanceof SpotifyApiError && err.status === 404) {
+          const wasWebDevice =
+            currentDeviceId === webDeviceIdRef.current || !webPlayerReadyRef.current;
+          const recoveredDeviceId = await ensureDevice({
+            forceRefresh: true,
+            reconnectWeb: wasWebDevice,
+          });
+          await skipToPrevious(recoveredDeviceId);
+        } else {
+          throw err;
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo volver a la pista anterior.');
     }
-  }, [station, syncProgressAnchor, ytPlayer]);
+  }, [station, ensureDevice, syncProgressAnchor, ytPlayer]);
 
   const seekTo = useCallback(async (positionMs: number) => {
     if (!station) return;
@@ -1196,7 +1344,31 @@ export function useRadioEngine(
             pendingTrackUriRef.current = { uri: targetTrack.uri, until: Date.now() + 5000 };
             syncProgressAnchor(0, targetTrack.duration_ms, true);
           }
-          await skipToNext(deviceIdRef.current);
+          const deviceId = deviceIdRef.current ?? (await ensureDevice());
+          try {
+            await skipToNext(deviceId);
+          } catch (err) {
+            if (err instanceof SpotifyApiError && err.status === 404) {
+              const wasWebDevice =
+                deviceId === webDeviceIdRef.current || !webPlayerReadyRef.current;
+              const recoveredDeviceId = await ensureDevice({
+                forceRefresh: true,
+                reconnectWeb: wasWebDevice,
+              });
+              if (currentMusicBlock.length > 0 && nextIdx < currentMusicBlock.length) {
+                await runPlayWithActivation(recoveredDeviceId, 'música (URIs)', (targetId) =>
+                  playUris({
+                    deviceId: targetId,
+                    uris: currentMusicBlock.slice(nextIdx).map((t) => t.uri),
+                  })
+                );
+              } else {
+                await skipToNext(recoveredDeviceId);
+              }
+            } else {
+              throw err;
+            }
+          }
           setCurrentTrackIndex(nextIdx);
         }
       } else if (modeRef.current === 'PLAYING_PODCAST') {
@@ -1226,7 +1398,14 @@ export function useRadioEngine(
               setCurrentEpisode(null);
               setCutPoint(null);
               if (cachedShowsRef.current?.stationId === station.id) {
-                setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+                setUpcomingEpisodes(
+                  buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+                    shufflePodcasts: Boolean(station.shufflePodcasts),
+                  })
+                );
+                setCompletedEpisodes(
+                  buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress)
+                );
               }
               songCount = station.songsBetweenPodcasts;
             } else {
@@ -1240,7 +1419,14 @@ export function useRadioEngine(
               setCurrentEpisode(updatedEp);
               setCutPoint(null);
               if (cachedShowsRef.current?.stationId === station.id) {
-                setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+                setUpcomingEpisodes(
+                  buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+                    shufflePodcasts: Boolean(station.shufflePodcasts),
+                  })
+                );
+                setCompletedEpisodes(
+                  buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress)
+                );
               }
               songCount = station.songsBetweenSegments;
             }
@@ -1255,12 +1441,38 @@ export function useRadioEngine(
     } catch (err) {
       setError(err instanceof Error ? err.message : 'No se pudo saltar.');
     }
-  }, [station, currentTrackIndex, currentMusicBlock.length, switchToPodcastNow, switchToMusicNow]);
+  }, [
+    station,
+    currentTrackIndex,
+    currentMusicBlock,
+    ensureDevice,
+    runPlayWithActivation,
+    startMusicBlock,
+    switchToPodcastNow,
+    syncProgressAnchor,
+    ytPlayer,
+  ]);
 
   const markEpisodeCompletedAndNext = useCallback(
     async (episodeId: string) => {
       if (!station) return;
       const progress = getStationProgress(station.id);
+      const matchedActive =
+        episodeRef.current?.episodeId === episodeId
+          ? episodeRef.current
+          : progress.activeEpisode?.episodeId === episodeId
+            ? progress.activeEpisode
+            : null;
+      const matchedUpcoming = upcomingEpisodesRef.current.find((e) => e.episodeId === episodeId);
+      if (matchedActive || matchedUpcoming) {
+        setLastSkippedEpisode({
+          episodeId,
+          title: matchedActive?.title ?? matchedUpcoming!.title,
+          showName: matchedActive?.showName ?? matchedUpcoming!.showName,
+          previousActiveEpisode: matchedActive,
+        });
+      }
+
       const completed = Array.from(new Set([...progress.completedEpisodeIds, episodeId]));
       const nextProgress: StationProgress = {
         ...progress,
@@ -1276,7 +1488,12 @@ export function useRadioEngine(
       }
 
       if (cachedShowsRef.current?.stationId === station.id) {
-        setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+        setUpcomingEpisodes(
+          buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+            shufflePodcasts: Boolean(station.shufflePodcasts),
+          })
+        );
+        setCompletedEpisodes(buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress));
       }
 
       if (modeRef.current === 'PLAYING_PODCAST' && episodeRef.current?.episodeId === episodeId) {
@@ -1293,10 +1510,16 @@ export function useRadioEngine(
     transitionLockRef.current = true;
     try {
       const progress = getStationProgress(station.id);
-      const targetEpisodeId =
-        episodeRef.current?.episodeId ?? progress.activeEpisode?.episodeId ?? null;
+      const activeSnapshot = episodeRef.current ?? progress.activeEpisode ?? null;
+      const targetEpisodeId = activeSnapshot?.episodeId ?? null;
 
       if (targetEpisodeId) {
+        setLastSkippedEpisode({
+          episodeId: targetEpisodeId,
+          title: activeSnapshot?.title ?? 'Episodio',
+          showName: activeSnapshot?.showName ?? '',
+          previousActiveEpisode: activeSnapshot,
+        });
         const nextProgress = skipEpisodeInProgress(progress, targetEpisodeId);
         saveStationProgress(station.id, nextProgress);
         episodeRef.current = null;
@@ -1304,7 +1527,12 @@ export function useRadioEngine(
         cutPointRef.current = null;
         setCutPoint(null);
         if (cachedShowsRef.current?.stationId === station.id) {
-          setUpcomingEpisodes(buildEpisodeQueue(cachedShowsRef.current.data, nextProgress));
+          setUpcomingEpisodes(
+            buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+              shufflePodcasts: Boolean(station.shufflePodcasts),
+            })
+          );
+          setCompletedEpisodes(buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress));
         }
       }
 
@@ -1316,6 +1544,166 @@ export function useRadioEngine(
       setIsLoading(false);
     }
   }, [station, startMusicBlock]);
+
+  const undoLastEpisodeSkip = useCallback(async () => {
+    if (!station || !lastSkippedEpisode || transitionLockRef.current) return;
+    setIsLoading(true);
+    setError(null);
+    transitionLockRef.current = true;
+    try {
+      const progress = getStationProgress(station.id);
+      const nextProgress = restoreEpisodeInProgress(
+        progress,
+        lastSkippedEpisode.episodeId,
+        lastSkippedEpisode.previousActiveEpisode
+      );
+      saveStationProgress(station.id, nextProgress);
+
+      if (cachedShowsRef.current?.stationId === station.id) {
+        setUpcomingEpisodes(
+          buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+            shufflePodcasts: Boolean(station.shufflePodcasts),
+          })
+        );
+        setCompletedEpisodes(buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress));
+      }
+
+      const showsData = cachedShowsRef.current?.data ?? [];
+      let candidate: EpisodeCandidate | undefined;
+      for (const show of showsData) {
+        const ep = show.episodes.find((e) => e.id === lastSkippedEpisode.episodeId);
+        if (ep) {
+          candidate = {
+            episodeId: ep.id,
+            showId: show.showId,
+            showName: show.showName,
+            title: ep.name,
+            uri: ep.uri,
+            image: ep.images?.[0]?.url ?? show.showImage,
+            durationMs: ep.duration_ms,
+            initialPositionMs: lastSkippedEpisode.previousActiveEpisode?.positionMs ?? 0,
+            releaseDate: ep.release_date,
+            description: ep.description || ep.html_description || '',
+            isInProgress: (lastSkippedEpisode.previousActiveEpisode?.positionMs ?? 0) > 10_000,
+            chapters: lastSkippedEpisode.previousActiveEpisode?.chapters,
+            provider: ep.provider ?? show.provider ?? 'spotify',
+          };
+          break;
+        }
+      }
+
+      if (!candidate && lastSkippedEpisode.previousActiveEpisode) {
+        const prev = lastSkippedEpisode.previousActiveEpisode;
+        candidate = {
+          episodeId: prev.episodeId,
+          showId: prev.showId,
+          showName: prev.showName,
+          title: prev.title,
+          uri: prev.uri,
+          image: prev.image,
+          durationMs: prev.durationMs,
+          initialPositionMs: prev.positionMs,
+          releaseDate: prev.releaseDate,
+          description: '',
+          isInProgress: prev.positionMs > 10_000,
+          chapters: prev.chapters,
+          provider: prev.provider ?? 'spotify',
+        };
+      }
+
+      setLastSkippedEpisode(null);
+      await startPodcastBlock(station, undefined, candidate);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo volver al episodio anterior.');
+    } finally {
+      transitionLockRef.current = false;
+      setIsLoading(false);
+    }
+  }, [station, lastSkippedEpisode, startPodcastBlock]);
+
+  const restoreEpisodeToQueue = useCallback(
+    async (episodeId: string, playNow = false) => {
+      if (!station) return;
+      const progress = getStationProgress(station.id);
+      const nextProgress = restoreEpisodeInProgress(progress, episodeId);
+      saveStationProgress(station.id, nextProgress);
+
+      if (lastSkippedEpisode?.episodeId === episodeId) {
+        setLastSkippedEpisode(null);
+      }
+
+      const showsData = cachedShowsRef.current?.stationId === station.id
+        ? cachedShowsRef.current.data
+        : [];
+      if (showsData.length > 0) {
+        setUpcomingEpisodes(
+          buildEpisodeQueue(showsData, nextProgress, {
+            shufflePodcasts: Boolean(station.shufflePodcasts),
+          })
+        );
+        setCompletedEpisodes(buildCompletedEpisodes(showsData, nextProgress));
+      }
+
+      if (!playNow) return;
+
+      let candidate: EpisodeCandidate | undefined;
+      for (const show of showsData) {
+        const ep = show.episodes.find((e) => e.id === episodeId);
+        if (ep) {
+          candidate = {
+            episodeId: ep.id,
+            showId: show.showId,
+            showName: show.showName,
+            title: ep.name,
+            uri: ep.uri,
+            image: ep.images?.[0]?.url ?? show.showImage,
+            durationMs: ep.duration_ms,
+            initialPositionMs: 0,
+            releaseDate: ep.release_date,
+            description: ep.description || ep.html_description || '',
+            isInProgress: false,
+            provider: ep.provider ?? show.provider ?? 'spotify',
+          };
+          break;
+        }
+      }
+      if (!candidate) return;
+
+      setIsLoading(true);
+      setError(null);
+      transitionLockRef.current = true;
+      try {
+        await startPodcastBlock(station, undefined, candidate);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'No se pudo reproducir el episodio.');
+      } finally {
+        transitionLockRef.current = false;
+        setIsLoading(false);
+      }
+    },
+    [station, lastSkippedEpisode, startPodcastBlock]
+  );
+
+  const clearCompletedEpisodes = useCallback(() => {
+    if (!station) return;
+    const progress = getStationProgress(station.id);
+    const nextProgress: StationProgress = {
+      ...progress,
+      completedEpisodeIds: [],
+    };
+    saveStationProgress(station.id, nextProgress);
+    setLastSkippedEpisode(null);
+    if (cachedShowsRef.current?.stationId === station.id) {
+      setUpcomingEpisodes(
+        buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+          shufflePodcasts: Boolean(station.shufflePodcasts),
+        })
+      );
+      setCompletedEpisodes(buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress));
+    } else {
+      setCompletedEpisodes([]);
+    }
+  }, [station]);
 
   const playSpecificEpisode = useCallback(
     async (candidate: EpisodeCandidate, startMsOverride?: number) => {
@@ -1792,18 +2180,29 @@ export function useRadioEngine(
               const reachedCutPoint =
                 snap.isPlaying && progressMs >= activeCut.cutAtMs - 1500;
 
-              if (reachedEpisodeEnd || (activeCut.reason === 'episode_end' && reachedCutPoint)) {
+                if (reachedEpisodeEnd || (activeCut.reason === 'episode_end' && reachedCutPoint)) {
                 transitionLockRef.current = true;
                 try {
                   const latest = getStationProgress(activeStation.id);
-                  saveStationProgress(activeStation.id, {
+                  const nextProgress: StationProgress = {
                     ...latest,
                     activeEpisode: null,
                     completedEpisodeIds: Array.from(
                       new Set([...latest.completedEpisodeIds, ep.episodeId])
                     ),
-                  });
+                  };
+                  saveStationProgress(activeStation.id, nextProgress);
                   setCurrentEpisode(null);
+                  if (cachedShowsRef.current?.stationId === activeStation.id) {
+                    setUpcomingEpisodes(
+                      buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+                        shufflePodcasts: Boolean(activeStation.shufflePodcasts),
+                      })
+                    );
+                    setCompletedEpisodes(
+                      buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress)
+                    );
+                  }
                   await startMusicBlock(
                     activeStation,
                     undefined,
@@ -1952,14 +2351,25 @@ export function useRadioEngine(
               transitionLockRef.current = true;
               try {
                 const latest = getStationProgress(activeStation.id);
-                saveStationProgress(activeStation.id, {
+                const nextProgress: StationProgress = {
                   ...latest,
                   activeEpisode: null,
                   completedEpisodeIds: Array.from(
                     new Set([...latest.completedEpisodeIds, ep.episodeId])
                   ),
-                });
+                };
+                saveStationProgress(activeStation.id, nextProgress);
                 setCurrentEpisode(null);
+                if (cachedShowsRef.current?.stationId === activeStation.id) {
+                  setUpcomingEpisodes(
+                    buildEpisodeQueue(cachedShowsRef.current.data, nextProgress, {
+                      shufflePodcasts: Boolean(activeStation.shufflePodcasts),
+                    })
+                  );
+                  setCompletedEpisodes(
+                    buildCompletedEpisodes(cachedShowsRef.current.data, nextProgress)
+                  );
+                }
                 await startMusicBlock(
                   activeStation,
                   undefined,
@@ -2076,6 +2486,8 @@ export function useRadioEngine(
     cutPoint,
     displayProgressMs,
     upcomingEpisodes,
+    completedEpisodes,
+    lastSkippedEpisode,
     rundown,
     noNewEpisodesNotice,
     isLoading,
@@ -2094,12 +2506,17 @@ export function useRadioEngine(
     switchToPodcastNow,
     skipCurrentTrack,
     skipCurrentPodcast,
+    undoLastEpisodeSkip,
+    clearLastSkippedEpisode: () => setLastSkippedEpisode(null),
+    restoreEpisodeToQueue,
+    clearCompletedEpisodes,
     markEpisodeCompletedAndNext,
     playSpecificEpisode,
     playSpecificTrack,
     refreshEpisodes,
     refreshDevices,
     selectDevice,
+    setYouTubeVideoSlot: ytPlayer.setVideoSlot,
     clearError: () => setError(null),
   };
 }

@@ -13,6 +13,8 @@ interface WinampPlaylistWindowProps {
   stations: RadioStation[];
   mode: RadioMode;
   rundown: RundownItem[];
+  selectedKey?: string | null;
+  onSelectKey?: (key: string | null) => void;
   currentDurationMs: number;
   currentProgressMs: number;
   isPipSupported: boolean;
@@ -53,6 +55,8 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
   stations,
   mode: _mode,
   rundown,
+  selectedKey: controlledSelectedKey,
+  onSelectKey,
   currentDurationMs,
   currentProgressMs,
   isPipSupported,
@@ -83,7 +87,9 @@ export const WinampPlaylistWindow: React.FC<WinampPlaylistWindowProps> = ({
   onLogout,
 }) => {
   const [shaded, setShaded] = useState(false);
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [internalSelectedKey, setInternalSelectedKey] = useState<string | null>(null);
+  const selectedKey = controlledSelectedKey !== undefined ? controlledSelectedKey : internalSelectedKey;
+  const setSelectedKey = onSelectKey ?? setInternalSelectedKey;
   const [openPopup, setOpenPopup] = useState<PopupKind>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 

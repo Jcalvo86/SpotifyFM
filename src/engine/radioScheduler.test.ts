@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import type { SpotifyEpisode, SpotifyTrack } from '../spotify/types';
 import type { RadioStation, StationProgress } from '../types/radio';
 import {
+  buildCompletedEpisodes,
   buildEpisodeQueue,
   buildRadioRundown,
   candidateToActiveEpisode,
   findTrackIndexInBlock,
   pickMusicBlock,
   pickNextEpisode,
+  restoreEpisodeInProgress,
   skipEpisodeInProgress,
   type ShowWithEpisodes,
 } from './radioScheduler';
@@ -392,6 +394,84 @@ describe('buildRadioRundown', () => {
       rundown.some((r) => r.kind === 'podcast_segment' && r.isCurrent && r.episode.episodeId === 'ep-4')
     ).toBe(true);
   });
+
+  it('conserva la numeración canónica y marca isCurrent en el segmento correspondiente cuando positionMs está en un segmento posterior', () => {
+    const station: RadioStation = {
+      id: 'st-5',
+      name: 'Seg FM',
+      frequency: '105.5 FM',
+      playlistId: 'pl-1',
+      playlistName: 'Mix',
+      shows: [{ id: 's1', name: 'Show' }],
+      songsBetweenSegments: 1,
+      songsBetweenPodcasts: 2,
+      podcastBlockMinutes: 12,
+      preferChapters: false,
+      shufflePlaylist: false,
+      createdAt: 1,
+    };
+
+    const currentEpisode = {
+      episodeId: 'ep-seg',
+      showId: 's1',
+      showName: 'Show',
+      title: 'Episodio largo',
+      uri: 'spotify:episode:ep-seg',
+      durationMs: 2_160_000, // 36 min -> 3 segmentos de 12 min
+      positionMs: 720_000, // inicio del segmento 2
+      releaseDate: '2026-12-10',
+      chapters: [],
+    };
+
+    const keepRundown = buildRadioRundown({
+      station,
+      mode: 'PLAYING_PODCAST',
+      playlistTracks: [makeTrack('t1'), makeTrack('t2')],
+      currentMusicBlock: [],
+      currentTrackIndex: 0,
+      currentEpisode,
+      upcomingEpisodes: [],
+      recentTrackUris: [],
+      rundownMode: 'keep_played',
+    });
+
+    // Esperado en keep_played: Seg 1 (played), Música (played), Seg 2 (current), Música, Seg 3
+    expect(keepRundown.map((r) => r.kind)).toEqual([
+      'podcast_segment',
+      'music',
+      'podcast_segment',
+      'music',
+      'podcast_segment',
+    ]);
+    expect(keepRundown.map((r) => [r.isPlayed ?? false, r.isCurrent])).toEqual([
+      [true, false],
+      [true, false],
+      [false, true],
+      [false, false],
+      [false, false],
+    ]);
+    const seg2 = keepRundown[2];
+    expect(seg2.kind === 'podcast_segment' && seg2.segment.index).toBe(2);
+    expect(seg2.kind === 'podcast_segment' && seg2.segment.total).toBe(3);
+
+    const shiftRundown = buildRadioRundown({
+      station,
+      mode: 'PLAYING_PODCAST',
+      playlistTracks: [makeTrack('t1'), makeTrack('t2')],
+      currentMusicBlock: [],
+      currentTrackIndex: 0,
+      currentEpisode,
+      upcomingEpisodes: [],
+      recentTrackUris: [],
+      rundownMode: 'shift_played',
+    });
+
+    const firstShift = shiftRundown[0];
+    expect(firstShift.kind).toBe('podcast_segment');
+    expect(firstShift.isCurrent).toBe(true);
+    expect(firstShift.kind === 'podcast_segment' && firstShift.segment.index).toBe(2);
+    expect(firstShift.kind === 'podcast_segment' && firstShift.segment.total).toBe(3);
+  });
 });
 
 describe('pickNextEpisode y findTrackIndexInBlock', () => {
@@ -568,5 +648,101 @@ describe('skipEpisodeInProgress', () => {
     expect(podcastItems.length).toBeGreaterThan(0);
     expect(podcastItems.every((r) => r.episode.episodeId === 'ep-next')).toBe(true);
     expect(podcastItems.some((r) => r.episode.episodeId === 'ep-skip')).toBe(false);
+  });
+
+  it('mantiene el episodio activo primero aunque shufflePodcasts esté activo', () => {
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Show 1',
+        episodes: [
+          makeEpisode('ep-1', '2026-12-10'),
+          makeEpisode('ep-2', '2026-12-11'),
+          makeEpisode('ep-3', '2026-12-12'),
+        ],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: {
+        episodeId: 'ep-1',
+        showId: 's1',
+        showName: 'Show 1',
+        title: 'Episode ep-1',
+        uri: 'spotify:episode:ep-1',
+        durationMs: 1_800_000,
+        positionMs: 240_000,
+        releaseDate: '2026-12-10',
+        chapters: [],
+      },
+      completedEpisodeIds: [],
+      recentTrackUris: [],
+    };
+
+    const queue = buildEpisodeQueue(shows, progress, { shufflePodcasts: true });
+    expect(queue.map((e) => e.episodeId).sort()).toEqual(['ep-1', 'ep-2', 'ep-3']);
+    expect(queue[0].episodeId).toBe('ep-1');
+
+    const picked = pickNextEpisode(shows, progress, { shufflePodcasts: true });
+    expect(picked?.episodeId).toBe('ep-1');
+    expect(picked?.initialPositionMs).toBe(240_000);
+  });
+
+  it('buildCompletedEpisodes ordena del más reciente completado/saltado hacia atrás y restoreEpisodeInProgress lo restaura', () => {
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Show 1',
+        episodes: [
+          makeEpisode('ep-1', '2026-12-10'),
+          makeEpisode('ep-2', '2026-12-11'),
+          makeEpisode('ep-3', '2026-12-12'),
+        ],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: null,
+      completedEpisodeIds: ['ep-1', 'ep-3'],
+      recentTrackUris: [],
+    };
+
+    const completed = buildCompletedEpisodes(shows, progress);
+    expect(completed.map((e) => e.episodeId)).toEqual(['ep-3', 'ep-1']);
+
+    const restored = restoreEpisodeInProgress(progress, 'ep-3', {
+      episodeId: 'ep-3',
+      showId: 's1',
+      showName: 'Show 1',
+      title: 'Episode ep-3',
+      uri: 'spotify:episode:ep-3',
+      durationMs: 1_800_000,
+      positionMs: 60_000,
+      releaseDate: '2026-12-12',
+      chapters: [],
+    });
+    expect(restored.completedEpisodeIds).toEqual(['ep-1']);
+    expect(restored.activeEpisode?.episodeId).toBe('ep-3');
+    expect(restored.activeEpisode?.positionMs).toBe(60_000);
+  });
+
+  it('pickNextEpisode respeta preferredNextEpisode cuando no hay activeEpisode', () => {
+    const shows: ShowWithEpisodes[] = [
+      {
+        showId: 's1',
+        showName: 'Show 1',
+        episodes: [makeEpisode('ep-1', '2026-12-10'), makeEpisode('ep-2', '2026-12-12')],
+      },
+    ];
+    const progress: StationProgress = {
+      activeEpisode: null,
+      completedEpisodeIds: [],
+      recentTrackUris: [],
+    };
+    const queue = buildEpisodeQueue(shows, progress);
+    const preferred = queue.find((e) => e.episodeId === 'ep-1')!;
+    const picked = pickNextEpisode(shows, progress, {
+      shufflePodcasts: true,
+      preferredNextEpisode: preferred,
+    });
+    expect(picked?.episodeId).toBe('ep-1');
   });
 });
