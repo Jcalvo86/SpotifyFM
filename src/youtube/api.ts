@@ -13,6 +13,9 @@ import {
   parseYouTubePlaylistId,
   type YouTubeChannel,
   type YouTubePlaylist,
+  type YouTubePreviewVideo,
+  type YouTubeSearchFilter,
+  type YouTubeSourceSearchResult,
   type YouTubeUserProfile,
 } from './types';
 
@@ -151,6 +154,7 @@ interface YtSubscriptionResource {
 
 interface YtSearchResource {
   id?: {
+    kind?: string;
     playlistId?: string;
     channelId?: string;
   };
@@ -270,6 +274,40 @@ export async function getMyYouTubeSubscriptions(): Promise<YouTubeChannel[]> {
     .filter((c): c is YouTubeChannel => c !== null);
 }
 
+const channelPlaylistsCache = new Map<string, YouTubePlaylist[]>();
+const sourceSearchCache = new Map<string, YouTubeSourceSearchResult[]>();
+const sourcePreviewCache = new Map<string, YouTubePreviewVideo[]>();
+
+async function enrichPlaylistItemCounts(playlists: YouTubePlaylist[]): Promise<YouTubePlaylist[]> {
+  const missingIds = Array.from(
+    new Set(playlists.filter((p) => p.itemCount === 0).map((p) => p.id))
+  );
+  if (missingIds.length === 0) return playlists;
+
+  try {
+    const countsById = new Map<string, number>();
+    for (let i = 0; i < missingIds.length; i += 50) {
+      const chunk = missingIds.slice(i, i + 50);
+      const data = await ytFetch<YtListResponse<YtPlaylistResource>>('playlists', {
+        part: 'contentDetails',
+        id: chunk.join(','),
+      });
+      for (const item of data.items ?? []) {
+        if (typeof item.contentDetails?.itemCount === 'number') {
+          countsById.set(item.id, item.contentDetails.itemCount);
+        }
+      }
+    }
+
+    return playlists.map((pl) => {
+      const count = countsById.get(pl.id);
+      return count !== undefined ? { ...pl, itemCount: count } : pl;
+    });
+  } catch {
+    return playlists;
+  }
+}
+
 export async function searchYouTubePlaylists(query: string): Promise<YouTubePlaylist[]> {
   if (!query.trim()) return [];
   const data = await ytFetch<YtListResponse<YtSearchResource>>('search', {
@@ -278,7 +316,7 @@ export async function searchYouTubePlaylists(query: string): Promise<YouTubePlay
     q: query.trim(),
     maxResults: '15',
   });
-  return (data.items ?? [])
+  const playlists = (data.items ?? [])
     .map((item): YouTubePlaylist | null => {
       const id = item.id?.playlistId;
       if (!id) return null;
@@ -292,6 +330,147 @@ export async function searchYouTubePlaylists(query: string): Promise<YouTubePlay
       };
     })
     .filter((p): p is YouTubePlaylist => p !== null);
+
+  return enrichPlaylistItemCounts(playlists);
+}
+
+export async function getYouTubeChannelPlaylists(channelId: string): Promise<YouTubePlaylist[]> {
+  const cached = channelPlaylistsCache.get(channelId);
+  if (cached) return cached;
+
+  const data = await ytFetch<YtListResponse<YtPlaylistResource>>('playlists', {
+    part: 'snippet,contentDetails',
+    channelId,
+    maxResults: '50',
+  });
+  const playlists = (data.items ?? []).map(mapPlaylist);
+  channelPlaylistsCache.set(channelId, playlists);
+  return playlists;
+}
+
+export async function searchYouTubeSources(
+  query: string,
+  filter: YouTubeSearchFilter = 'all'
+): Promise<YouTubeSourceSearchResult[]> {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const cacheKey = `${filter}:${trimmed.toLowerCase()}`;
+  const cached = sourceSearchCache.get(cacheKey);
+  if (cached) return cached;
+
+  const data = await ytFetch<YtListResponse<YtSearchResource>>('search', {
+    part: 'snippet',
+    type: filter === 'all' ? 'channel,playlist' : filter,
+    q: trimmed,
+    maxResults: '20',
+  });
+
+  const results: YouTubeSourceSearchResult[] = [];
+  const playlistResults: YouTubePlaylist[] = [];
+
+  for (const item of data.items ?? []) {
+    if (item.id?.channelId) {
+      results.push({
+        kind: 'channel',
+        id: item.id.channelId,
+        title: item.snippet?.title ?? 'Canal',
+        description: item.snippet?.description ?? '',
+        image: pickBestThumbnail(item.snippet?.thumbnails),
+      });
+    } else if (item.id?.playlistId) {
+      const playlist: YouTubePlaylist = {
+        id: item.id.playlistId,
+        title: item.snippet?.title ?? 'Playlist',
+        description: item.snippet?.description ?? '',
+        image: pickBestThumbnail(item.snippet?.thumbnails),
+        channelTitle: item.snippet?.channelTitle ?? 'YouTube',
+        itemCount: 0,
+      };
+      playlistResults.push(playlist);
+      results.push({ kind: 'playlist', ...playlist });
+    }
+  }
+
+  let finalResults = results;
+  if (playlistResults.length > 0) {
+    const enriched = await enrichPlaylistItemCounts(playlistResults);
+    const enrichedById = new Map(enriched.map((pl) => [pl.id, pl.itemCount]));
+    finalResults = results.map((res) =>
+      res.kind === 'playlist'
+        ? { ...res, itemCount: enrichedById.get(res.id) ?? res.itemCount }
+        : res
+    );
+  }
+
+  sourceSearchCache.set(cacheKey, finalResults);
+  return finalResults;
+}
+
+export async function getYouTubeSourcePreview(
+  sourceId: string,
+  sourceKind: 'channel' | 'playlist',
+  limit = 8
+): Promise<YouTubePreviewVideo[]> {
+  const cacheKey = `${sourceKind}:${sourceId}:${limit}`;
+  const cached = sourcePreviewCache.get(cacheKey);
+  if (cached) return cached;
+
+  let targetPlaylistId = sourceId;
+  if (sourceKind === 'channel') {
+    const chData = await ytFetch<YtListResponse<YtChannelResource>>('channels', {
+      part: 'contentDetails',
+      id: sourceId,
+    });
+    const uploadsId = chData.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+    if (!uploadsId) {
+      sourcePreviewCache.set(cacheKey, []);
+      return [];
+    }
+    targetPlaylistId = uploadsId;
+  }
+
+  const rawItems = await fetchPlaylistItems(targetPlaylistId, limit);
+  const videoIds = Array.from(
+    new Set(
+      rawItems
+        .map((it) => it.contentDetails?.videoId ?? it.snippet?.resourceId?.videoId)
+        .filter((id): id is string => Boolean(id))
+    )
+  );
+
+  if (videoIds.length === 0) {
+    sourcePreviewCache.set(cacheKey, []);
+    return [];
+  }
+
+  const detailsMap = await fetchVideosDetailsBatch(videoIds);
+  const previews: YouTubePreviewVideo[] = [];
+
+  for (const videoId of videoIds) {
+    const video = detailsMap.get(videoId);
+    if (!video) continue;
+    if (video.status?.privacyStatus === 'private') continue;
+    const title = video.snippet?.title ?? 'Video de YouTube';
+    if (title === 'Deleted video' || title === 'Private video') continue;
+
+    const durationMs = parseIso8601DurationMs(video.contentDetails?.duration ?? '');
+    const embeddable = video.status?.embeddable !== false;
+    const isShort = durationMs > 0 && durationMs < MIN_YOUTUBE_PODCAST_DURATION_MS;
+
+    previews.push({
+      id: videoId,
+      title,
+      channelTitle: video.snippet?.channelTitle ?? 'YouTube',
+      image: pickBestThumbnail(video.snippet?.thumbnails),
+      durationMs,
+      embeddable,
+      isShort,
+    });
+  }
+
+  sourcePreviewCache.set(cacheKey, previews);
+  return previews;
 }
 
 export async function searchYouTubeChannels(query: string): Promise<YouTubeChannel[]> {

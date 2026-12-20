@@ -1,5 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import { Ban, Check, Link2, Loader2, Mic, Music2, Search, X, Youtube } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  Ban,
+  Check,
+  ExternalLink,
+  Eye,
+  Link2,
+  ListVideo,
+  Loader2,
+  Mic,
+  Music2,
+  Search,
+  X,
+  Youtube,
+} from 'lucide-react';
 import { getSavedShows, getUserPlaylists, searchShows } from '../spotify/api';
 import type { SpotifyPlaylist, SpotifyShow } from '../spotify/types';
 import { loadUnembeddableUris } from '../storage/stationsStore';
@@ -8,13 +22,22 @@ import {
   checkYouTubePlaylistEmbeddability,
   getMyYouTubePlaylists,
   getMyYouTubeSubscriptions,
+  getYouTubeChannelPlaylists,
+  getYouTubeSourcePreview,
   resolveYouTubePlaylist,
   resolveYouTubeSource,
-  searchYouTubeChannels,
   searchYouTubePlaylists,
+  searchYouTubeSources,
   type YouTubeEmbeddabilityReport,
 } from '../youtube/api';
-import type { YouTubeChannel, YouTubePlaylist } from '../youtube/types';
+import {
+  parseYouTubeChannelInput,
+  type YouTubeChannel,
+  type YouTubePlaylist,
+  type YouTubePreviewVideo,
+  type YouTubeSearchFilter,
+  type YouTubeSourceSearchResult,
+} from '../youtube/types';
 
 interface StationEditorModalProps {
   isOpen: boolean;
@@ -39,6 +62,18 @@ function generateId(): string {
     return crypto.randomUUID();
   }
   return `st_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function formatPreviewDuration(ms: number): string {
+  if (ms <= 0) return '';
+  const totalSec = Math.floor(ms / 1000);
+  const hours = Math.floor(totalSec / 3600);
+  const minutes = Math.floor((totalSec % 3600) / 60);
+  const seconds = totalSec % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+  }
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
 export const StationEditorModal: React.FC<StationEditorModalProps> = ({
@@ -84,8 +119,27 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
   const [ytPlaylistResults, setYtPlaylistResults] = useState<YouTubePlaylist[]>([]);
   const [ytPlaylistQuery, setYtPlaylistQuery] = useState('');
   const [ytSubscriptions, setYtSubscriptions] = useState<YouTubeChannel[]>([]);
-  const [ytChannelResults, setYtChannelResults] = useState<YouTubeChannel[]>([]);
   const [ytSourceQuery, setYtSourceQuery] = useState('');
+  const [ytSourceFilter, setYtSourceFilter] = useState<YouTubeSearchFilter>('all');
+  const [ytSourceResults, setYtSourceResults] = useState<YouTubeSourceSearchResult[]>([]);
+  const [ytSourceHasSearched, setYtSourceHasSearched] = useState(false);
+  const [browsingChannel, setBrowsingChannel] = useState<YouTubeChannel | null>(null);
+  const [channelPlaylists, setChannelPlaylists] = useState<YouTubePlaylist[]>([]);
+  const [loadingChannelPlaylists, setLoadingChannelPlaylists] = useState(false);
+  const [channelPlaylistFilter, setChannelPlaylistFilter] = useState('');
+  const channelPlaylistsReqRef = useRef(0);
+  const [previewingSource, setPreviewingSource] = useState<{
+    kind: 'channel' | 'playlist';
+    id: string;
+    title: string;
+    subtitle?: string;
+    image?: string;
+    channel?: YouTubeChannel;
+    playlist?: YouTubePlaylist;
+  } | null>(null);
+  const [previewVideos, setPreviewVideos] = useState<YouTubePreviewVideo[]>([]);
+  const [loadingPreview, setLoadingPreview] = useState(false);
+  const previewReqRef = useRef(0);
 
   const [loadingLibrary, setLoadingLibrary] = useState(false);
   const [searchingPlaylists, setSearchingPlaylists] = useState(false);
@@ -106,7 +160,18 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
     setYtPlaylistQuery('');
     setYtPlaylistResults([]);
     setYtSourceQuery('');
-    setYtChannelResults([]);
+    setYtSourceFilter('all');
+    setYtSourceResults([]);
+    setYtSourceHasSearched(false);
+    setBrowsingChannel(null);
+    setChannelPlaylists([]);
+    setLoadingChannelPlaylists(false);
+    setChannelPlaylistFilter('');
+    channelPlaylistsReqRef.current += 1;
+    setPreviewingSource(null);
+    setPreviewVideos([]);
+    setLoadingPreview(false);
+    previewReqRef.current += 1;
 
     if (editingStation) {
       const mp = editingStation.musicProvider ?? 'spotify';
@@ -265,21 +330,21 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
     }
   };
 
-  const handleSearchOrAddYtSource = async () => {
+  const isDirectYtSourceInput = parseYouTubeChannelInput(ytSourceQuery) !== null;
+
+  const handleSearchOrAddYtSource = async (filterOverride?: YouTubeSearchFilter) => {
     const q = ytSourceQuery.trim();
     if (!q) {
-      setYtChannelResults([]);
+      setYtSourceResults([]);
+      setYtSourceHasSearched(false);
+      setBrowsingChannel(null);
+      setPreviewingSource(null);
       return;
     }
     setSearchingShows(true);
     setError(null);
     try {
-      if (
-        q.includes('youtube.com') ||
-        q.includes('youtu.be') ||
-        q.startsWith('@') ||
-        /^UC[A-Za-z0-9_-]{20,}$/.test(q)
-      ) {
+      if (parseYouTubeChannelInput(q) !== null) {
         const resolved = await resolveYouTubeSource(q);
         setSelectedShows((prev) => {
           if (prev.some((s) => s.id === resolved.id && (s.provider ?? 'spotify') === 'youtube')) {
@@ -297,14 +362,95 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
           ];
         });
         setYtSourceQuery('');
+        setBrowsingChannel(null);
+        setPreviewingSource(null);
       } else {
-        const results = await searchYouTubeChannels(q);
-        setYtChannelResults(results);
+        setBrowsingChannel(null);
+        setPreviewingSource(null);
+        const results = await searchYouTubeSources(q, filterOverride ?? ytSourceFilter);
+        setYtSourceResults(results);
+        setYtSourceHasSearched(true);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Error buscando canales en YouTube.');
+      setError(err instanceof Error ? err.message : 'Error buscando en YouTube.');
     } finally {
       setSearchingShows(false);
+    }
+  };
+
+  const handleYtSourceFilterChange = (nextFilter: YouTubeSearchFilter) => {
+    setYtSourceFilter(nextFilter);
+    const q = ytSourceQuery.trim();
+    if (ytSourceHasSearched && q && parseYouTubeChannelInput(q) === null) {
+      void handleSearchOrAddYtSource(nextFilter);
+    }
+  };
+
+  const handleOpenChannelPlaylists = async (channel: YouTubeChannel) => {
+    const reqId = ++channelPlaylistsReqRef.current;
+    setBrowsingChannel(channel);
+    setChannelPlaylistFilter('');
+    setChannelPlaylists([]);
+    setLoadingChannelPlaylists(true);
+    setError(null);
+    try {
+      const lists = await getYouTubeChannelPlaylists(channel.id);
+      if (channelPlaylistsReqRef.current === reqId) {
+        setChannelPlaylists(lists);
+      }
+    } catch (err) {
+      if (channelPlaylistsReqRef.current === reqId) {
+        setError(err instanceof Error ? err.message : 'No se pudieron cargar las playlists del canal.');
+      }
+    } finally {
+      if (channelPlaylistsReqRef.current === reqId) {
+        setLoadingChannelPlaylists(false);
+      }
+    }
+  };
+
+  const toggleYouTubePlaylist = (playlist: YouTubePlaylist) => {
+    setSelectedShows((prev) => {
+      const exists = prev.some((s) => s.id === playlist.id && s.provider === 'youtube');
+      if (exists) {
+        return prev.filter((s) => !(s.id === playlist.id && s.provider === 'youtube'));
+      }
+      return [
+        ...prev,
+        {
+          id: playlist.id,
+          name: playlist.title,
+          image: playlist.image,
+          provider: 'youtube',
+          sourceKind: 'playlist',
+        },
+      ];
+    });
+  };
+
+  const handleOpenSourcePreview = async (
+    source: NonNullable<typeof previewingSource>
+  ) => {
+    const reqId = ++previewReqRef.current;
+    setPreviewingSource(source);
+    setPreviewVideos([]);
+    setLoadingPreview(true);
+    setError(null);
+    try {
+      const videos = await getYouTubeSourcePreview(source.id, source.kind, 8);
+      if (previewReqRef.current === reqId) {
+        setPreviewVideos(videos);
+      }
+    } catch (err) {
+      if (previewReqRef.current === reqId) {
+        setError(
+          err instanceof Error ? err.message : 'No se pudo cargar la vista previa.'
+        );
+      }
+    } finally {
+      if (previewReqRef.current === reqId) {
+        setLoadingPreview(false);
+      }
     }
   };
 
@@ -391,7 +537,12 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
   );
   const displayedSpotifyShows = spotifyShowSearch.length > 0 ? spotifyShowSearch : savedSpotifyShows;
   const displayedYtPlaylists = ytPlaylistResults.length > 0 ? ytPlaylistResults : ytPlaylists;
-  const displayedYtChannels = ytChannelResults.length > 0 ? ytChannelResults : ytSubscriptions;
+  const displayedYtSources: YouTubeSourceSearchResult[] = ytSourceHasSearched
+    ? ytSourceResults
+    : ytSubscriptions.map((ch) => ({ kind: 'channel', ...ch }));
+  const filteredChannelPlaylists = channelPlaylists.filter((pl) =>
+    pl.title.toLowerCase().includes(channelPlaylistFilter.toLowerCase())
+  );
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
@@ -735,7 +886,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
                       }`}
                     >
                       <span className="text-[10px] font-bold uppercase opacity-80">
-                        {isYt ? 'YT' : 'SP'}
+                        {isYt ? (s.sourceKind === 'playlist' ? 'YT · PL' : 'YT') : 'SP'}
                       </span>
                       {s.name}
                       <button
@@ -831,7 +982,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
               </>
             ) : (
               <>
-                <div className="flex gap-2 mb-1.5">
+                <div className="flex gap-2 mb-2">
                   <input
                     type="text"
                     value={ytSourceQuery}
@@ -842,7 +993,7 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
                         void handleSearchOrAddYtSource();
                       }
                     }}
-                    placeholder="Buscar canal o pegar URL (/@canal, /channel/UC..., ?list=...)..."
+                    placeholder="Buscar canal, playlist o pegar URL (/@canal, ?list=..., PL...)..."
                     className="flex-1 rounded-lg bg-[#242424] border border-white/10 px-3 py-2 text-xs text-white focus:outline-none focus:border-red-400"
                   />
                   <button
@@ -852,56 +1003,465 @@ export const StationEditorModal: React.FC<StationEditorModalProps> = ({
                   >
                     {searchingShows ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : ytSourceQuery.includes('youtube.com') || ytSourceQuery.startsWith('@') ? (
+                    ) : isDirectYtSourceInput ? (
                       <Link2 className="w-3.5 h-3.5" />
                     ) : (
                       <Search className="w-3.5 h-3.5" />
                     )}
-                    {ytSourceQuery.includes('youtube.com') || ytSourceQuery.startsWith('@')
-                      ? 'Agregar URL'
-                      : 'Buscar'}
+                    {isDirectYtSourceInput ? 'Agregar URL' : 'Buscar'}
                   </button>
                 </div>
-                <p className="text-[11px] text-[#727272] mb-2">
-                  Los videos de menos de 3 minutos (Shorts/clips) se filtran automáticamente.
-                </p>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-44 overflow-y-auto pr-1">
-                  {displayedYtChannels.map((ch) => {
-                    const isSelected = selectedShows.some(
-                      (s) => s.id === ch.id && s.provider === 'youtube'
-                    );
-                    return (
+                {previewingSource ? (
+                  <div className="rounded-xl bg-[#202020] border border-white/10 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            previewReqRef.current += 1;
+                            setPreviewingSource(null);
+                            setLoadingPreview(false);
+                          }}
+                          className="rounded-lg bg-[#282828] hover:bg-[#333333] px-2.5 py-1 text-xs text-white flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          Volver
+                        </button>
+                        {previewingSource.image && (
+                          <img
+                            src={previewingSource.image}
+                            alt={previewingSource.title}
+                            className={`w-6 h-6 object-cover shrink-0 ${
+                              previewingSource.kind === 'channel' ? 'rounded-full' : 'rounded'
+                            }`}
+                          />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {previewingSource.title}
+                          </p>
+                          {previewingSource.subtitle && (
+                            <p className="text-[11px] text-[#B3B3B3] truncate">
+                              {previewingSource.subtitle}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {(previewingSource.channel || previewingSource.playlist) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (previewingSource.kind === 'channel' && previewingSource.channel) {
+                              toggleYouTubeChannel(previewingSource.channel);
+                            } else if (
+                              previewingSource.kind === 'playlist' &&
+                              previewingSource.playlist
+                            ) {
+                              toggleYouTubePlaylist(previewingSource.playlist);
+                            }
+                          }}
+                          className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 ${
+                            selectedShows.some(
+                              (s) =>
+                                s.id === previewingSource.id && s.provider === 'youtube'
+                            )
+                              ? 'bg-red-500 text-white'
+                              : 'bg-[#282828] text-[#B3B3B3] hover:text-white'
+                          }`}
+                        >
+                          {selectedShows.some(
+                            (s) =>
+                              s.id === previewingSource.id && s.provider === 'youtube'
+                          )
+                            ? previewingSource.kind === 'channel'
+                              ? 'Agregado'
+                              : 'Agregada'
+                            : '+ Agregar'}
+                        </button>
+                      )}
+                    </div>
+
+                    {loadingPreview ? (
+                      <div className="py-6 flex items-center justify-center text-xs text-[#B3B3B3] gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-red-400" />
+                        Cargando vista previa...
+                      </div>
+                    ) : previewVideos.length === 0 ? (
+                      <p className="text-xs text-[#727272] py-3">
+                        No se encontraron videos públicos en esta fuente.
+                      </p>
+                    ) : (
+                      <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                        {previewVideos.map((v) => {
+                          const durText = formatPreviewDuration(v.durationMs);
+                          return (
+                            <div
+                              key={v.id}
+                              className="flex items-center gap-2.5 p-1.5 rounded-lg bg-[#242424] hover:bg-[#2a2a2a]"
+                            >
+                              {v.image ? (
+                                <img
+                                  src={v.image}
+                                  alt={v.title}
+                                  className="w-14 h-8 rounded object-cover bg-[#121212] shrink-0"
+                                />
+                              ) : (
+                                <div className="w-14 h-8 rounded bg-[#121212] shrink-0 flex items-center justify-center text-red-400">
+                                  <Youtube className="w-4 h-4" />
+                                </div>
+                              )}
+                              <div className="min-w-0 flex-1">
+                                <p
+                                  className="text-xs font-medium text-white truncate"
+                                  title={v.title}
+                                >
+                                  {v.title}
+                                </p>
+                                <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[#B3B3B3]">
+                                  <span className="truncate max-w-[140px]">
+                                    {v.channelTitle}
+                                  </span>
+                                  {durText && <span className="font-mono">· {durText}</span>}
+                                  {v.isShort && (
+                                    <span className="rounded px-1.5 py-0.2 text-[10px] font-semibold bg-[#F59E0B]/20 text-[#FDE68A]">
+                                      Short (se omite)
+                                    </span>
+                                  )}
+                                  {!v.embeddable && (
+                                    <span className="rounded px-1.5 py-0.2 text-[10px] font-semibold bg-red-500/20 text-red-200">
+                                      No embebible
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <a
+                                href={`https://www.youtube.com/watch?v=${v.id}`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title="Abrir en YouTube"
+                                className="p-1.5 rounded-md text-[#B3B3B3] hover:text-white hover:bg-white/10 shrink-0"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" />
+                              </a>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ) : !browsingChannel ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                      <div className="flex items-center gap-1">
+                        {(
+                          [
+                            { id: 'all', label: 'Todo' },
+                            { id: 'channel', label: 'Canales' },
+                            { id: 'playlist', label: 'Playlists' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleYtSourceFilterChange(opt.id)}
+                            className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition cursor-pointer ${
+                              ytSourceFilter === opt.id
+                                ? 'bg-red-500 text-white'
+                                : 'bg-[#242424] text-[#B3B3B3] hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <p className="text-[11px] text-[#727272]">
+                        Videos &lt; 3 min se filtran automáticamente.
+                      </p>
+                    </div>
+
+                    {displayedYtSources.length === 0 ? (
+                      <p className="text-xs text-[#727272] py-3">
+                        {ytSourceHasSearched
+                          ? 'No se encontraron resultados para esa búsqueda.'
+                          : youtubeOAuthConnected
+                            ? 'Buscá un canal o playlist por tema, o pegá una URL arriba.'
+                            : 'Buscá canales o playlists públicas por tema (ej: arquitectura), o pegá una URL arriba.'}
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-1">
+                        {displayedYtSources.map((item) => {
+                          if (item.kind === 'channel') {
+                            const isSelected = selectedShows.some(
+                              (s) => s.id === item.id && s.provider === 'youtube'
+                            );
+                            return (
+                              <div
+                                key={`ch-${item.id}`}
+                                className={`flex items-center gap-2 p-2 rounded-lg transition ${
+                                  isSelected
+                                    ? 'bg-red-500/20 border border-red-400'
+                                    : 'bg-[#242424] border border-transparent hover:bg-[#2e2e2e]'
+                                }`}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => toggleYouTubeChannel(item)}
+                                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                                >
+                                  {item.image ? (
+                                    <img
+                                      src={item.image}
+                                      alt={item.title}
+                                      className="w-9 h-9 rounded-full object-cover bg-[#121212] shrink-0"
+                                    />
+                                  ) : (
+                                    <div className="w-9 h-9 rounded-full bg-[#121212] shrink-0 flex items-center justify-center text-red-400">
+                                      <Youtube className="w-4 h-4" />
+                                    </div>
+                                  )}
+                                  <div className="min-w-0 flex-1">
+                                    <p className="text-xs font-semibold text-white truncate">
+                                      {item.title}
+                                    </p>
+                                    <p className="text-[11px] text-[#B3B3B3] truncate">
+                                      Canal de YouTube
+                                    </p>
+                                  </div>
+                                  {isSelected && (
+                                    <Check className="w-4 h-4 text-red-400 shrink-0" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void handleOpenSourcePreview({
+                                      kind: 'channel',
+                                      id: item.id,
+                                      title: item.title,
+                                      subtitle: 'Canal de YouTube',
+                                      image: item.image,
+                                      channel: item,
+                                    })
+                                  }
+                                  title="Ver últimos videos"
+                                  className="rounded-md bg-[#181818] hover:bg-black/60 border border-white/10 p-1.5 text-[#E5E5E5] hover:text-white shrink-0 cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleOpenChannelPlaylists(item)}
+                                  title="Ver playlists de este canal"
+                                  className="rounded-md bg-[#181818] hover:bg-black/60 border border-white/10 px-2 py-1 text-[10px] font-semibold text-[#E5E5E5] hover:text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                                >
+                                  <ListVideo className="w-3 h-3 text-red-400" />
+                                  Playlists
+                                </button>
+                              </div>
+                            );
+                          }
+
+                          const isSelected = selectedShows.some(
+                            (s) => s.id === item.id && s.provider === 'youtube'
+                          );
+                          return (
+                            <div
+                              key={`pl-${item.id}`}
+                              className={`flex items-center gap-2 p-2 rounded-lg transition ${
+                                isSelected
+                                  ? 'bg-red-500/20 border border-red-400'
+                                  : 'bg-[#242424] border border-transparent hover:bg-[#2e2e2e]'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleYouTubePlaylist(item)}
+                                className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                {item.image ? (
+                                  <img
+                                    src={item.image}
+                                    alt={item.title}
+                                    className="w-9 h-9 rounded object-cover bg-[#121212] shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-9 h-9 rounded bg-[#121212] shrink-0 flex items-center justify-center text-red-400">
+                                    <ListVideo className="w-4 h-4" />
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {item.title}
+                                  </p>
+                                  <p className="text-[11px] text-[#B3B3B3] truncate">
+                                    Playlist · {item.channelTitle}
+                                    {item.itemCount > 0 ? ` · ${item.itemCount} videos` : ''}
+                                  </p>
+                                </div>
+                                {isSelected && (
+                                  <Check className="w-4 h-4 text-red-400 shrink-0" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleOpenSourcePreview({
+                                    kind: 'playlist',
+                                    id: item.id,
+                                    title: item.title,
+                                    subtitle: item.channelTitle,
+                                    image: item.image,
+                                    playlist: item,
+                                  })
+                                }
+                                title="Ver videos de esta playlist"
+                                className="rounded-md bg-[#181818] hover:bg-black/60 border border-white/10 px-2 py-1 text-[10px] font-semibold text-[#E5E5E5] hover:text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3 text-red-400" />
+                                Ver
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="rounded-xl bg-[#202020] border border-white/10 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            channelPlaylistsReqRef.current += 1;
+                            setBrowsingChannel(null);
+                            setLoadingChannelPlaylists(false);
+                          }}
+                          className="rounded-lg bg-[#282828] hover:bg-[#333333] px-2.5 py-1 text-xs text-white flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <ArrowLeft className="w-3.5 h-3.5" />
+                          Volver
+                        </button>
+                        {browsingChannel.image && (
+                          <img
+                            src={browsingChannel.image}
+                            alt={browsingChannel.title}
+                            className="w-6 h-6 rounded-full object-cover shrink-0"
+                          />
+                        )}
+                        <span className="text-xs font-semibold text-white truncate">
+                          Playlists de {browsingChannel.title}
+                        </span>
+                      </div>
                       <button
-                        key={ch.id}
                         type="button"
-                        onClick={() => toggleYouTubeChannel(ch)}
-                        className={`flex items-center gap-2.5 p-2 rounded-lg text-left transition cursor-pointer ${
-                          isSelected
-                            ? 'bg-red-500/20 border border-red-400'
-                            : 'bg-[#242424] border border-transparent hover:bg-[#2e2e2e]'
+                        onClick={() => toggleYouTubeChannel(browsingChannel)}
+                        className={`rounded-full px-2.5 py-1 text-[11px] font-semibold transition cursor-pointer shrink-0 ${
+                          selectedShows.some(
+                            (s) => s.id === browsingChannel.id && s.provider === 'youtube'
+                          )
+                            ? 'bg-red-500 text-white'
+                            : 'bg-[#282828] text-[#B3B3B3] hover:text-white'
                         }`}
                       >
-                        {ch.image ? (
-                          <img
-                            src={ch.image}
-                            alt={ch.title}
-                            className="w-9 h-9 rounded-full object-cover bg-[#121212] shrink-0"
-                          />
-                        ) : (
-                          <div className="w-9 h-9 rounded-full bg-[#121212] shrink-0 flex items-center justify-center text-red-400">
-                            <Youtube className="w-4 h-4" />
-                          </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-semibold text-white truncate">{ch.title}</p>
-                          <p className="text-[11px] text-[#B3B3B3] truncate">Canal de YouTube</p>
-                        </div>
-                        {isSelected && <Check className="w-4 h-4 text-red-400 shrink-0" />}
+                        {selectedShows.some(
+                          (s) => s.id === browsingChannel.id && s.provider === 'youtube'
+                        )
+                          ? 'Canal agregado'
+                          : '+ Todo el canal'}
                       </button>
-                    );
-                  })}
-                </div>
+                    </div>
+
+                    {channelPlaylists.length > 4 && (
+                      <input
+                        type="text"
+                        value={channelPlaylistFilter}
+                        onChange={(e) => setChannelPlaylistFilter(e.target.value)}
+                        placeholder="Filtrar playlists de este canal..."
+                        className="w-full rounded-lg bg-[#242424] border border-white/10 px-3 py-1.5 text-xs text-white focus:outline-none focus:border-red-400"
+                      />
+                    )}
+
+                    {loadingChannelPlaylists ? (
+                      <div className="py-6 flex items-center justify-center text-xs text-[#B3B3B3] gap-2">
+                        <Loader2 className="w-4 h-4 animate-spin text-red-400" />
+                        Cargando playlists del canal...
+                      </div>
+                    ) : filteredChannelPlaylists.length === 0 ? (
+                      <p className="text-xs text-[#727272] py-3">
+                        {channelPlaylists.length === 0
+                          ? 'Este canal no tiene playlists públicas.'
+                          : 'Ninguna playlist coincide con el filtro.'}
+                      </p>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-1">
+                        {filteredChannelPlaylists.map((pl) => {
+                          const isSelected = selectedShows.some(
+                            (s) => s.id === pl.id && s.provider === 'youtube'
+                          );
+                          return (
+                            <div
+                              key={pl.id}
+                              className={`flex items-center gap-2 p-2 rounded-lg transition ${
+                                isSelected
+                                  ? 'bg-red-500/20 border border-red-400'
+                                  : 'bg-[#242424] border border-transparent hover:bg-[#2e2e2e]'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => toggleYouTubePlaylist(pl)}
+                                className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                              >
+                                {pl.image ? (
+                                  <img
+                                    src={pl.image}
+                                    alt={pl.title}
+                                    className="w-9 h-9 rounded object-cover bg-[#121212] shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-9 h-9 rounded bg-[#121212] shrink-0 flex items-center justify-center text-red-400">
+                                    <ListVideo className="w-4 h-4" />
+                                  </div>
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {pl.title}
+                                  </p>
+                                  <p className="text-[11px] text-[#B3B3B3] truncate">
+                                    {pl.itemCount > 0 ? `${pl.itemCount} videos` : 'Playlist'}
+                                  </p>
+                                </div>
+                                {isSelected && (
+                                  <Check className="w-4 h-4 text-red-400 shrink-0" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleOpenSourcePreview({
+                                    kind: 'playlist',
+                                    id: pl.id,
+                                    title: pl.title,
+                                    subtitle: browsingChannel.title,
+                                    image: pl.image,
+                                    playlist: pl,
+                                  })
+                                }
+                                title="Ver videos de esta playlist"
+                                className="rounded-md bg-[#181818] hover:bg-black/60 border border-white/10 px-2 py-1 text-[10px] font-semibold text-[#E5E5E5] hover:text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3 text-red-400" />
+                                Ver
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>

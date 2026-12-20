@@ -65,6 +65,12 @@ import { getYouTubePlaylistTracks, getYouTubeSourceEpisodes } from '../youtube/a
 import { useYouTubeAudioPlayer, type YouTubePlayerSnapshot } from '../youtube/player';
 import { extractYouTubeVideoIdFromUri } from '../youtube/types';
 
+function buildShowsCacheKey(shows: RadioStation['shows']): string {
+  return shows
+    .map((s) => `${s.provider ?? 'spotify'}:${s.sourceKind ?? 'show'}:${s.id}`)
+    .join('|');
+}
+
 export interface EngineProvidersConfig {
   spotifyEnabled: boolean;
   spotifyAuthenticated: boolean;
@@ -244,7 +250,7 @@ export function useRadioEngine(
   );
 
   const cachedTracksRef = useRef<{ playlistId: string; provider: MediaProvider; tracks: SpotifyTrack[] } | null>(null);
-  const cachedShowsRef = useRef<{ stationId: string; data: ShowWithEpisodes[] } | null>(null);
+  const cachedShowsRef = useRef<{ stationId: string; showsKey: string; data: ShowWithEpisodes[] } | null>(null);
   const playlistContextFallbackRef = useRef<boolean>(false);
   const contextPlayedUrisRef = useRef<string[]>([]);
   const activeMusicBlockTargetCountRef = useRef<number>(2);
@@ -552,8 +558,13 @@ export function useRadioEngine(
         cachedTracksRef.current = { playlistId: targetStation.playlistId, provider: 'spotify', tracks };
       }
 
+      const showsKey = buildShowsCacheKey(targetStation.shows);
       let showsData: ShowWithEpisodes[];
-      if (!forceRefresh && cachedShowsRef.current?.stationId === targetStation.id) {
+      if (
+        !forceRefresh &&
+        cachedShowsRef.current?.stationId === targetStation.id &&
+        cachedShowsRef.current.showsKey === showsKey
+      ) {
         showsData = cachedShowsRef.current.data;
       } else {
         showsData = await Promise.all(
@@ -597,10 +608,15 @@ export function useRadioEngine(
             };
           })
         );
-        cachedShowsRef.current = { stationId: targetStation.id, data: showsData };
+        cachedShowsRef.current = { stationId: targetStation.id, showsKey, data: showsData };
       }
 
-      const progress = getStationProgress(targetStation.id);
+      let progress = getStationProgress(targetStation.id);
+      const validShowIds = new Set(targetStation.shows.map((s) => s.id));
+      if (progress.activeEpisode && !validShowIds.has(progress.activeEpisode.showId)) {
+        progress = { ...progress, activeEpisode: null };
+        saveStationProgress(targetStation.id, progress);
+      }
       const queue = buildEpisodeQueue(showsData, progress, {
         shufflePodcasts: Boolean(targetStation.shufflePodcasts),
       });
@@ -608,9 +624,7 @@ export function useRadioEngine(
       setPlaylistTracks(tracks);
       setUpcomingEpisodes(queue);
       setCompletedEpisodes(completed);
-      if (progress.activeEpisode) {
-        setCurrentEpisode(progress.activeEpisode);
-      }
+      setCurrentEpisode(progress.activeEpisode);
 
       return { tracks, showsData, progress, queue };
     },
@@ -650,6 +664,12 @@ export function useRadioEngine(
     }
   }, [webDeviceId, isSpotifyActive, refreshDevices]);
 
+  const stationPlaylistKey = station
+    ? `${station.musicProvider ?? 'spotify'}:${station.playlistId}`
+    : '';
+  const stationShowsKey = station ? buildShowsCacheKey(station.shows) : '';
+  const loadedMediaSignatureRef = useRef<string>('');
+
   useEffect(() => {
     setError(null);
     setNoNewEpisodesNotice(false);
@@ -660,6 +680,7 @@ export function useRadioEngine(
     setLastSkippedEpisode(null);
 
     if (!station || !hasAnyProvider) {
+      loadedMediaSignatureRef.current = '';
       setUpcomingEpisodes([]);
       setCompletedEpisodes([]);
       setCurrentEpisode(null);
@@ -670,6 +691,7 @@ export function useRadioEngine(
     const progress = getStationProgress(station.id);
     setCurrentEpisode(progress.activeEpisode);
     setMode('IDLE');
+    loadedMediaSignatureRef.current = `${station.id}|${stationPlaylistKey}|${stationShowsKey}`;
 
     void (async () => {
       try {
@@ -679,6 +701,27 @@ export function useRadioEngine(
       }
     })();
   }, [station?.id, hasAnyProvider, isSpotifyActive, isYouTubeActive, loadStationMedia]);
+
+  useEffect(() => {
+    if (!station || !hasAnyProvider) return;
+    const nextSig = `${station.id}|${stationPlaylistKey}|${stationShowsKey}`;
+    if (loadedMediaSignatureRef.current === nextSig) return;
+
+    const prevPlaylistKey = loadedMediaSignatureRef.current.split('|')[1] ?? '';
+    if (prevPlaylistKey && prevPlaylistKey !== stationPlaylistKey) {
+      setCurrentMusicBlock([]);
+      setCurrentTrackIndex(0);
+    }
+    loadedMediaSignatureRef.current = nextSig;
+
+    void (async () => {
+      try {
+        await loadStationMedia(station, false);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Error al actualizar la estación.');
+      }
+    })();
+  }, [station?.id, stationPlaylistKey, stationShowsKey, hasAnyProvider, isSpotifyActive, isYouTubeActive, loadStationMedia]);
 
   useEffect(() => {
     if (!station) return;
@@ -927,7 +970,7 @@ export function useRadioEngine(
       setCompletedEpisodes(buildCompletedEpisodes(showsData, nextProgress));
       syncProgressAnchor(activeEp.positionMs, activeEp.durationMs, true);
     },
-    [ensureDevice, loadStationMedia, runPlayWithActivation, startMusicBlock, syncProgressAnchor]
+    [ensureDevice, loadStationMedia, pauseOtherProvider, runPlayWithActivation, startMusicBlock, syncProgressAnchor, ytPlayer]
   );
 
   const startStation = useCallback(async () => {
@@ -1171,7 +1214,21 @@ export function useRadioEngine(
       modeRef.current === 'PLAYING_MUSIC' || modeRef.current === 'PLAYING_PODCAST'
     );
     if (modeRef.current === 'PLAYING_PODCAST' && episodeRef.current) {
-      setCurrentEpisode((prev) => (prev ? { ...prev, positionMs: clamped } : prev));
+      const updatedEp: ActiveEpisodeState = { ...episodeRef.current, positionMs: clamped };
+      setCurrentEpisode(updatedEp);
+      const nextCut = getNextCutPoint(
+        clamped,
+        updatedEp.durationMs,
+        updatedEp.chapters,
+        station.podcastBlockMinutes,
+        station.preferChapters
+      );
+      setCutPoint(nextCut);
+      const stored = getStationProgress(station.id);
+      saveStationProgress(station.id, {
+        ...stored,
+        activeEpisode: updatedEp,
+      });
     }
 
     try {

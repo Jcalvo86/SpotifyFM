@@ -21,6 +21,22 @@ export interface YouTubeUserProfile {
   image?: string;
 }
 
+export type YouTubeSearchFilter = 'all' | 'channel' | 'playlist';
+
+export type YouTubeSourceSearchResult =
+  | ({ kind: 'channel' } & YouTubeChannel)
+  | ({ kind: 'playlist' } & YouTubePlaylist);
+
+export interface YouTubePreviewVideo {
+  id: string;
+  title: string;
+  channelTitle: string;
+  image?: string;
+  durationMs: number;
+  embeddable: boolean;
+  isShort: boolean;
+}
+
 /** Videos más cortos que 3 minutos se consideran Shorts/clips y se excluyen de podcasts. */
 export const MIN_YOUTUBE_PODCAST_DURATION_MS = 180_000;
 

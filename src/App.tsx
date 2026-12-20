@@ -498,6 +498,7 @@ export function App() {
         onTogglePip={() => void handleTogglePip()}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onLogout={handleLogout}
+        onSeek={(pos) => void engine.seekTo(pos)}
       />
 
       {/* Modal crear/editar estación */}

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   FastForward,
   Laptop,
@@ -49,6 +49,7 @@ interface NowPlayingBarProps {
   onTogglePip: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
+  onSeek?: (positionMs: number) => void;
 }
 
 function getDeviceIcon(type: string) {
@@ -86,8 +87,11 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
   onTogglePip,
   onOpenSettings,
   onLogout,
+  onSeek,
 }) => {
   const [showDevices, setShowDevices] = useState(false);
+  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const [dragProgressMs, setDragProgressMs] = useState<number | null>(null);
 
   const isPlaying = mode === 'PLAYING_MUSIC' || mode === 'PLAYING_PODCAST';
   const item = playback?.item ?? null;
@@ -114,7 +118,18 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
     displayProgressMs > 0
       ? displayProgressMs
       : playback?.progress_ms ?? currentEpisode?.positionMs ?? 0;
-  const progressPct = durationMs > 0 ? Math.min(100, (progressMs / durationMs) * 100) : 0;
+  const effectiveProgressMs = dragProgressMs ?? progressMs;
+  const progressPct = durationMs > 0 ? Math.min(100, (effectiveProgressMs / durationMs) * 100) : 0;
+  const canSeek = Boolean(onSeek && durationMs > 0 && mode !== 'IDLE');
+
+  const computeSeekMsFromClientX = (clientX: number): number => {
+    const bar = progressBarRef.current;
+    if (!bar || durationMs <= 0) return 0;
+    const rect = bar.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * durationMs);
+  };
 
   const cutPct =
     mode === 'PLAYING_PODCAST' && cutPoint && durationMs > 0
@@ -122,7 +137,7 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
       : null;
 
   const remainingToCutMs =
-    mode === 'PLAYING_PODCAST' && cutPoint ? Math.max(0, cutPoint.cutAtMs - progressMs) : null;
+    mode === 'PLAYING_PODCAST' && cutPoint ? Math.max(0, cutPoint.cutAtMs - effectiveProgressMs) : null;
 
   const activeDevice = devices.find((d) => d.id === selectedDeviceId) ?? devices.find((d) => d.is_active);
 
@@ -210,21 +225,75 @@ export const NowPlayingBar: React.FC<NowPlayingBarProps> = ({
         </div>
 
         <div className="w-full flex items-center gap-2 text-[11px] font-mono text-[#B3B3B3]">
-          <span className="w-10 text-right">{formatMs(progressMs)}</span>
-          <div className="relative flex-1 h-1.5 bg-[#4D4D4D] rounded-full overflow-visible">
+          <span className="w-10 text-right">{formatMs(effectiveProgressMs)}</span>
+          <div
+            role="slider"
+            tabIndex={canSeek ? 0 : -1}
+            aria-label="Posición de reproducción"
+            aria-valuemin={0}
+            aria-valuemax={durationMs}
+            aria-valuenow={Math.round(effectiveProgressMs)}
+            onPointerDown={(e) => {
+              if (!canSeek) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragProgressMs(computeSeekMsFromClientX(e.clientX));
+            }}
+            onPointerMove={(e) => {
+              if (dragProgressMs === null) return;
+              setDragProgressMs(computeSeekMsFromClientX(e.clientX));
+            }}
+            onPointerUp={(e) => {
+              if (dragProgressMs === null) return;
+              const targetMs = computeSeekMsFromClientX(e.clientX);
+              setDragProgressMs(null);
+              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              onSeek?.(targetMs);
+            }}
+            onPointerCancel={() => {
+              setDragProgressMs(null);
+            }}
+            onKeyDown={(e) => {
+              if (!canSeek || !onSeek) return;
+              if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                onSeek(Math.min(durationMs, effectiveProgressMs + 5000));
+              } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                onSeek(Math.max(0, effectiveProgressMs - 5000));
+              }
+            }}
+            className={`py-2 -my-2 flex-1 group select-none ${
+              canSeek ? 'cursor-pointer' : 'cursor-default'
+            }`}
+          >
             <div
-              className={`h-full rounded-full transition-all ${
-                mode === 'PLAYING_PODCAST' ? 'bg-[#F59E0B]' : 'bg-[#1DB954]'
-              }`}
-              style={{ width: `${progressPct}%` }}
-            />
-            {cutPct !== null && (
+              ref={progressBarRef}
+              className="relative h-1.5 bg-[#4D4D4D] rounded-full overflow-visible"
+            >
               <div
-                className="absolute top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-[#F59E0B]"
-                style={{ left: `calc(${cutPct}% - 5px)` }}
-                title={`Próximo corte: ${formatMs(cutPoint!.cutAtMs)}`}
+                className={`h-full rounded-full ${
+                  dragProgressMs !== null ? 'transition-none' : 'transition-all'
+                } ${mode === 'PLAYING_PODCAST' ? 'bg-[#F59E0B]' : 'bg-[#1DB954]'}`}
+                style={{ width: `${progressPct}%` }}
               />
-            )}
+              {canSeek && (
+                <div
+                  className={`pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3 h-3 rounded-full bg-white shadow transition-opacity ${
+                    dragProgressMs !== null ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                  }`}
+                  style={{ left: `${progressPct}%` }}
+                />
+              )}
+              {cutPct !== null && (
+                <div
+                  className="pointer-events-none absolute top-1/2 -translate-y-1/2 w-2.5 h-2.5 rounded-full bg-white ring-2 ring-[#F59E0B]"
+                  style={{ left: `calc(${cutPct}% - 5px)` }}
+                  title={`Próximo corte: ${formatMs(cutPoint!.cutAtMs)}`}
+                />
+              )}
+            </div>
           </div>
           <span className="w-10">{formatMs(durationMs)}</span>
         </div>

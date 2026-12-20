@@ -63,6 +63,10 @@ describe('YouTube utilities', () => {
       type: 'playlist',
       value: 'PL1234567890abcdef',
     });
+    expect(parseYouTubeChannelInput('PL1234567890abcdef')).toEqual({
+      type: 'playlist',
+      value: 'PL1234567890abcdef',
+    });
   });
 
   it('builds and extracts YouTube video URIs', () => {

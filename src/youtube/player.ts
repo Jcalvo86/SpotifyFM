@@ -108,6 +108,7 @@ export function useYouTubeAudioPlayer(
   onVideoPlaying?: () => void
 ) {
   const [isReady, setIsReady] = useState(false);
+  const isReadyRef = useRef(false);
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoSlotRef = useRef<HTMLElement | null>(null);
@@ -227,14 +228,14 @@ export function useYouTubeAudioPlayer(
   );
 
   const ensurePlayer = useCallback(async (): Promise<YTPlayerInstance> => {
-    if (playerRef.current && isReady) {
+    if (playerRef.current && isReadyRef.current) {
       return playerRef.current;
     }
 
     await loadYouTubeIframeApi();
 
     if (playerRef.current) {
-      if (isReady) return playerRef.current;
+      if (isReadyRef.current) return playerRef.current;
       await new Promise<void>((resolve) => {
         readyWaitersRef.current.push(resolve);
       });
@@ -276,6 +277,7 @@ export function useYouTubeAudioPlayer(
         events: {
           onReady: () => {
             instance.setVolume(volumeRef.current);
+            isReadyRef.current = true;
             setIsReady(true);
             applyHostStyles();
             const waiters = readyWaitersRef.current.splice(0);
@@ -302,7 +304,7 @@ export function useYouTubeAudioPlayer(
 
       playerRef.current = instance;
     });
-  }, [applyHostStyles, isReady]);
+  }, [applyHostStyles]);
 
   useEffect(() => {
     if (!enabled) {
@@ -326,6 +328,8 @@ export function useYouTubeAudioPlayer(
         containerRef.current.remove();
         containerRef.current = null;
       }
+      isReadyRef.current = false;
+      readyWaitersRef.current = [];
       setIsReady(false);
     }
   }, [enabled]);
@@ -352,6 +356,8 @@ export function useYouTubeAudioPlayer(
         containerRef.current.remove();
         containerRef.current = null;
       }
+      isReadyRef.current = false;
+      readyWaitersRef.current = [];
     };
   }, []);
 
