@@ -60,6 +60,11 @@ async function spotifyFetch<T>(
     return spotifyFetch<T>(path, options, attempt + 1);
   }
 
+  if ((response.status === 502 || response.status === 503 || response.status === 504) && attempt < 1) {
+    await delay(1000);
+    return spotifyFetch<T>(path, options, attempt + 1);
+  }
+
   if (response.status === 204 || response.status === 202) {
     return undefined as T;
   }
