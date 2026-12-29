@@ -352,29 +352,52 @@ export function useRadioEngine(
         return deviceIdRef.current;
       }
 
+      const waitForDeviceRegistration = async (
+        targetId: string,
+        maxAttempts = 8,
+        delayMs = 350
+      ): Promise<SpotifyDevice | null> => {
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          const list = await refreshDevices();
+          const found = list.find((d) => d.id === targetId && !d.is_restricted);
+          if (found) return found;
+          if (attempt < maxAttempts - 1) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+          }
+        }
+        return null;
+      };
+
+      const activateReconnectedWebDevice = async (freshWebId: string): Promise<string> => {
+        webDeviceIdRef.current = freshWebId;
+        webPlayerReadyRef.current = true;
+        deviceIdRef.current = freshWebId;
+        setSelectedDeviceId(freshWebId);
+        saveSelectedDeviceId(freshWebId);
+        const registered = await waitForDeviceRegistration(freshWebId);
+        activeDeviceMetaRef.current = registered ?? {
+          id: freshWebId,
+          name: 'SpotifyFM (Chrome)',
+          type: 'Computer',
+          is_active: false,
+          is_private_session: false,
+          is_restricted: false,
+          volume_percent: 80,
+        };
+        await activateWebPlayer();
+        if (registered && !registered.is_active) {
+          await transferPlayback(freshWebId, false).catch(() => undefined);
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+        return freshWebId;
+      };
+
       if (forceRefresh) {
         activeDeviceMetaRef.current = null;
         if (reconnectWeb && isSpotifyActive && !needsStreamingReauth) {
           const freshWebId = await reconnectWebPlayer();
           if (freshWebId) {
-            webDeviceIdRef.current = freshWebId;
-            webPlayerReadyRef.current = true;
-            deviceIdRef.current = freshWebId;
-            setSelectedDeviceId(freshWebId);
-            saveSelectedDeviceId(freshWebId);
-            activeDeviceMetaRef.current = {
-              id: freshWebId,
-              name: 'SpotifyFM (Chrome)',
-              type: 'Computer',
-              is_active: false,
-              is_private_session: false,
-              is_restricted: false,
-              volume_percent: 80,
-            };
-            await activateWebPlayer();
-            await transferPlayback(freshWebId, false).catch(() => undefined);
-            await new Promise((resolve) => setTimeout(resolve, 350));
-            return freshWebId;
+            return await activateReconnectedWebDevice(freshWebId);
           }
         }
       }
@@ -397,24 +420,7 @@ export function useRadioEngine(
         if (!reconnectWeb && isSpotifyActive && !needsStreamingReauth) {
           const freshWebId = await reconnectWebPlayer();
           if (freshWebId) {
-            webDeviceIdRef.current = freshWebId;
-            webPlayerReadyRef.current = true;
-            deviceIdRef.current = freshWebId;
-            setSelectedDeviceId(freshWebId);
-            saveSelectedDeviceId(freshWebId);
-            activeDeviceMetaRef.current = {
-              id: freshWebId,
-              name: 'SpotifyFM (Chrome)',
-              type: 'Computer',
-              is_active: false,
-              is_private_session: false,
-              is_restricted: false,
-              volume_percent: 80,
-            };
-            await activateWebPlayer();
-            await transferPlayback(freshWebId, false).catch(() => undefined);
-            await new Promise((resolve) => setTimeout(resolve, 350));
-            return freshWebId;
+            return await activateReconnectedWebDevice(freshWebId);
           }
         }
 
