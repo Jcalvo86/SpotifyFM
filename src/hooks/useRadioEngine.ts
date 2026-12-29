@@ -1034,9 +1034,29 @@ export function useRadioEngine(
       const deviceId = deviceIdRef.current;
       if (prevMode === 'PAUSED') {
         setMode(lastPausedModeRef.current);
+        if (isUsingWebPlayer()) {
+          await activateWebPlayer();
+        }
         const handledLocally = isUsingWebPlayer() ? await resumeWebPlayer() : false;
         if (!handledLocally) {
-          await resumePlayback(deviceId);
+          try {
+            await resumePlayback(deviceId);
+          } catch (resumeErr) {
+            const ep = lastPausedModeRef.current === 'PLAYING_PODCAST' ? episodeRef.current : null;
+            if (ep?.uri) {
+              const freshDeviceId = await ensureDevice({
+                forceRefresh: true,
+                reconnectWeb: isUsingWebPlayer(),
+              });
+              await playUris({
+                deviceId: freshDeviceId,
+                uris: [ep.uri],
+                positionMs: Math.max(0, Math.floor(ep.positionMs || 0)),
+              });
+            } else {
+              throw resumeErr;
+            }
+          }
         }
       } else {
         const nextPausedMode =
@@ -1077,9 +1097,29 @@ export function useRadioEngine(
         }
         const deviceId = deviceIdRef.current;
         setMode(lastPausedModeRef.current);
+        if (isUsingWebPlayer()) {
+          await activateWebPlayer();
+        }
         const handledLocally = isUsingWebPlayer() ? await resumeWebPlayer() : false;
         if (!handledLocally) {
-          await resumePlayback(deviceId);
+          try {
+            await resumePlayback(deviceId);
+          } catch (resumeErr) {
+            const ep = lastPausedModeRef.current === 'PLAYING_PODCAST' ? episodeRef.current : null;
+            if (ep?.uri) {
+              const freshDeviceId = await ensureDevice({
+                forceRefresh: true,
+                reconnectWeb: isUsingWebPlayer(),
+              });
+              await playUris({
+                deviceId: freshDeviceId,
+                uris: [ep.uri],
+                positionMs: Math.max(0, Math.floor(ep.positionMs || 0)),
+              });
+            } else {
+              throw resumeErr;
+            }
+          }
         }
         return;
       }
