@@ -2341,9 +2341,13 @@ export function useRadioEngine(
           if (!isSpotifyActive) return;
           const state = await getPlaybackState();
           if (!state) return;
+          const currentMode = modeRef.current;
+          if (currentMode === 'PLAYING_MUSIC' && state.item && state.item.type !== 'track') {
+            // Ignore stale episode state while transitioning to or playing a music block
+            return;
+          }
           setPlayback(state);
 
-          const currentMode = modeRef.current;
           if (currentMode === 'PAUSED') {
             if (state.is_playing) {
               setMode(lastPausedModeRef.current);
